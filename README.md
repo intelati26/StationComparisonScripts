@@ -19,6 +19,9 @@ Set of scripts to compare a personal weather station to observations/other stati
 ### Forecasting
 - `hyperlocal/coldpool.py` — Valley cold-air-pool low-temperature prediction, fitted to the database (see `hyperlocal/README.md`)
 
+### SPC guidance comparison
+- `SPCToLocal/` - SPC HREF and REFS lightning probabilities against the station's detector (see `SPCToLocal/README.md`)
+
 ### Shared Library
 - `weather_common.py` — Common utilities for database operations, data fetching, and parsing
 

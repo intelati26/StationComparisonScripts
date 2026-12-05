@@ -1,0 +1,27 @@
+# chat export: holds identifying details
+*.json
+
+# keys
+*.env
+.env
+
+# station history, forecast stores, logs, crontab backups
+data/
+
+# generated from station data (lightning dates)
+coverage.csv
+BINS.md
+PROGRESS.md
+
+# day notes
+weather-notes*.txt
+notes_inbox/
+*.jsonl
+
+__pycache__/
+*.part
+
+# design chat extracted to markdown: same private details as the export
+design/
+# grid verification: its days come from station lightning
+GRID.md
