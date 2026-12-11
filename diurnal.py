@@ -18,8 +18,9 @@ from astral import Observer
 from astral.sun import sun, elevation
 
 DB_PATH = "weather_archive.db"
-LAT = 0.0
-LON = 0.0
+# Station location from the environment or .env (WEATHER_LAT / WEATHER_LON); never hard-coded here.
+LAT = float(os.environ["WEATHER_LAT"]) if os.environ.get("WEATHER_LAT") else None
+LON = float(os.environ["WEATHER_LON"]) if os.environ.get("WEATHER_LON") else None
 
 # Model tier hierarchy for cascade unification (higher = better)
 MODEL_TIER = {
@@ -102,6 +103,8 @@ def main():
     parser.add_argument("--lat", type=float, default=LAT)
     parser.add_argument("--lon", type=float, default=LON)
     args = parser.parse_args()
+    if args.lat is None or args.lon is None:
+        parser.error("set WEATHER_LAT and WEATHER_LON in .env, or pass --lat and --lon")
 
     if not os.path.exists(DB_PATH):
         print(f"Database {DB_PATH} not found.")

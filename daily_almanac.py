@@ -50,7 +50,7 @@ Usage:
     # Short-record personal station: borrow temp climatology from the
     # nearest long-term ACIS site (needs coordinates since the Ambient station isn't
     # ACIS-registered):
-    python daily_almanac.py AMBIENT --lat 0.0 --lon 0.0 --min-years 10
+    python daily_almanac.py AMBIENT --lat <lat> --lon <lon> --min-years 10
 """
 
 import argparse
@@ -76,7 +76,7 @@ def load_env_file(path=".env"):
     """
     Minimal .env parser (KEY=VALUE per line, '#' comments, optional
     quotes) -- no python-dotenv dependency. Lets --lat/--lon/--db/etc
-    default from a .env file (e.g. ALMANAC_LAT=0.0) instead of being
+    default from a .env file (e.g. ALMANAC_LAT=<lat>) instead of being
     retyped on every run.
     """
     import os
