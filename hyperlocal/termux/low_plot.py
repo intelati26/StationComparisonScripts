@@ -23,11 +23,12 @@ H = d["hours"]; t = [datetime.fromisoformat(h["utc"].replace("Z", "+00:00")).ast
 fc = [h["forecast"] for h in H]; fin = [h["final"] + d["bias"] for h in H]
 low_t = datetime.fromisoformat(d["low_utc"].replace("Z", "+00:00")).astimezone(tz)
 dark = "#14111f"; fg = "#e8e6f0"
-fig, ax = plt.subplots(3, 1, figsize=(7.2, 6.4), dpi=130, sharex=True, gridspec_kw={"height_ratios": [3, 1.1, 1.1]}, facecolor=dark)
+fig, ax = plt.subplots(3, 1, figsize=(7.2, 7.0), dpi=130, sharex=True, gridspec_kw={"height_ratios": [3, 1.9, 1.1]}, facecolor=dark)
 for a in ax:
     a.set_facecolor(dark); a.tick_params(colors=fg, labelsize=8); [s.set_color("#59546e") for s in a.spines.values()]; a.grid(alpha=0.2)
 a = ax[0]
 a.plot(t, fc, color="#8f8aa6", lw=1.6, ls="--", label=f"{d['source']} forecast (low {d['forecast_low']:.0f} F)")
+a.plot(t, [h["dewpoint"] for h in H], color="#5ec8d8", lw=1.5, ls="--", label="dewpoint the equation uses")
 a.plot(t, fin, color="#3ddc97", lw=2.2, label=f"adjusted by the equation (low {d['low']:.0f} F)")
 if d["sd"]:
     a.fill_between(t, [v - d["sd"] for v in fin], [v + d["sd"] for v in fin], color="#3ddc97", alpha=0.15, label=f"+-{d['sd']:g} F")
@@ -39,8 +40,21 @@ a.set_ylabel("temperature (F)", color=fg, fontsize=9); a.legend(fontsize=7.5, fr
 asof = datetime.fromisoformat(d["as_of_utc"].replace("Z", "+00:00")).astimezone(tz) if d.get("as_of_utc") else None
 head = f"Night of {datetime.strptime(d['night_date'], '%Y-%m-%d'):%m/%d/%y}, as of {asof:%m/%d/%y} {asof.hour % 12 or 12}:{asof:%M}{'am' if asof.hour < 12 else 'pm'} ({d['as_of_utc'][11:16]}Z)\n" if asof else "Tonight's "
 a.set_title(f"{head}low {d['low']:.0f} F +-{d['sd']:g}  (forecast {d['forecast_low']:.0f} F)", color=fg, fontsize=11)
-ax[1].plot(t, [h["wind_aloft"] for h in H], color="#ff9f6e", lw=1.8); ax[1].axhline(30, color="#ff9f6e", lw=0.8, ls=":")
-ax[1].set_ylabel("wind 450 m\n(mph)", color=fg, fontsize=8)
+# each factor of the drop, 0 to 1 (drop = A x night x wind x cloud x dryness): any one near 0 removes it, the product is the share of the full drop that is left
+import math
+A = d["amp"]
+fw = [math.exp(-(h["wind_aloft"] / 30.0) ** 3) for h in H]; fcl = [1 - 0.8 * h["cloud"] / 100 for h in H]
+fd = [min(1.0, max(0.0, h["forecast"] - h["dewpoint"]) / 12.0) for h in H]
+fn = [min(1.0, h["drop"] / (A * w * c_ * d_)) if A * w * c_ * d_ > 1e-9 else 0.0 for h, w, c_, d_ in zip(H, fw, fcl, fd)]
+share = [h["drop"] / A for h in H]
+lines = (("night", fn, "#b39ddb"), ("wind", fw, "#6ec6ff"), ("cloud", fcl, "#b0b0b0"), ("dryness", fd, "#5ec8d8"))
+for name, v, col in lines: ax[1].plot(t, v, color=col, lw=1.6)
+ax[1].fill_between(t, share, color="#ff9f6e", alpha=0.3); ax[1].plot(t, share, color="#ff9f6e", lw=2.4)
+ly = -1.0
+for name, v, col in sorted(lines + (("= drop share", share, "#ff9f6e"),), key=lambda l: l[1][-1]):
+    ly = max(v[-1], ly + 0.1)
+    ax[1].annotate(name, (t[-1], v[-1]), xytext=(t[-1] + timedelta(minutes=20), ly), textcoords="data", va="center", fontsize=7, color=col)
+ax[1].set_ylim(-0.03, 1.08); ax[1].set_ylabel("factors (1 = full,\n0 = none)", color=fg, fontsize=8)
 ax[2].bar(t, [h["drop"] for h in H], width=0.03, color="#3ddc97"); ax[2].set_ylabel("drop (F)", color=fg, fontsize=8)
 ax[2].xaxis.set_major_formatter(md.DateFormatter("%-I%p", tz=tz)); ax[2].xaxis.set_major_locator(md.HourLocator(interval=2, tz=tz))
 fig.tight_layout(); fig.savefig(out, facecolor=dark); print(out)
