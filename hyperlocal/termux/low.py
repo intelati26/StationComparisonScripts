@@ -235,7 +235,7 @@ zt = lambda t: (t - OFFSET).strftime("%Y-%m-%dT%H:%M:%SZ")
 NIGHT_DATE = (rows[0][0] - timedelta(days=1) if rows[0][0].hour < 12 else rows[0][0]).strftime("%Y-%m-%d")      # the evening the night began
 PAYLOAD = {"night_date": NIGHT_DATE, "as_of_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "low": round(LOW, 1), "equation_low": round(pl[6], 1), "low_utc": zt(pl[0]), "forecast_low": round(fl[1], 1), "rule": round(rule, 1), "bias": a.bias, "sd": a.sd, "lowest99": round(LOWEST, 1), "amp": a.amp, "source": LABEL, "td_adjust": adj,
            "utc_offset_seconds": d.get("utc_offset_seconds") or 0, "cloud_mean": round(cloud), "wind_aloft_max": round(umax),
-           "hours": [{"utc": zt(t), "forecast": round(temp, 1), "dewpoint": round(td, 1), "cloud": cl, "wind_aloft": round(u, 1), "drop": round(dr, 2), "final": round(pr, 1)} for t, temp, td, cl, u, dr, pr in rows]}
+           "hours": [{"utc": zt(t), "forecast": round(temp, 1), "dewpoint": round(td, 1), "cloud": cl, "night": round(night(t), 3), "wind_aloft": round(u, 1), "drop": round(dr, 2), "final": round(pr, 1)} for t, temp, td, cl, u, dr, pr in rows]}
 if a.log is not None:
     path = os.path.expanduser(a.log or os.environ.get("HYPERLOCAL_LOG") or "~/.low_log.jsonl")
     with open(path, "a") as lf:

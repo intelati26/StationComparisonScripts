@@ -77,7 +77,8 @@ A = j["amp"]
 fw = [math.exp(-(h["wind_aloft"] / 30.0) ** 3) for h in H]
 fc = [1 - 0.8 * h["cloud"] / 100 for h in H]
 fd = [min(1.0, max(0.0, h["forecast"] - h["dewpoint"]) / 12.0) for h in H]
-fn = [min(1.0, h["drop"] / (A * w * c_ * d_)) if A * w * c_ * d_ > 1e-9 else 0.0 for h, w, c_, d_ in zip(H, fw, fc, fd)]
+# the equation's own night ramp (0 by day, up over 2 h after sunset, down over 2 h after sunrise); older low.py output lacks it, so back it out of the drop
+fn = [h["night"] if "night" in h else (min(1.0, h["drop"] / (A * w * c_ * d_)) if A * w * c_ * d_ > 1e-9 else 0.0) for h, w, c_, d_ in zip(H, fw, fc, fd)]
 share = [h["drop"] / A for h in H]
 lines = (("night", fn, "#7e57c2"), ("wind 450 m up", fw, "#2a78d6"), ("cloud", fc, "gray"), ("dryness (temp - dew)", fd, "teal"))
 for name, v, col in lines:

@@ -45,7 +45,8 @@ import math
 A = d["amp"]
 fw = [math.exp(-(h["wind_aloft"] / 30.0) ** 3) for h in H]; fcl = [1 - 0.8 * h["cloud"] / 100 for h in H]
 fd = [min(1.0, max(0.0, h["forecast"] - h["dewpoint"]) / 12.0) for h in H]
-fn = [min(1.0, h["drop"] / (A * w * c_ * d_)) if A * w * c_ * d_ > 1e-9 else 0.0 for h, w, c_, d_ in zip(H, fw, fcl, fd)]
+# the equation's own night ramp (0 by day, up over 2 h after sunset, down over 2 h after sunrise); older low.py output lacks it, so back it out of the drop
+fn = [h["night"] if "night" in h else (min(1.0, h["drop"] / (A * w * c_ * d_)) if A * w * c_ * d_ > 1e-9 else 0.0) for h, w, c_, d_ in zip(H, fw, fcl, fd)]
 share = [h["drop"] / A for h in H]
 lines = (("night", fn, "#b39ddb"), ("wind", fw, "#6ec6ff"), ("cloud", fcl, "#b0b0b0"), ("dryness", fd, "#5ec8d8"))
 for name, v, col in lines: ax[1].plot(t, v, color=col, lw=1.6)
