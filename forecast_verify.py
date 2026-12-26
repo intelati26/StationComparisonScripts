@@ -9,6 +9,8 @@ lows, chance of precipitation) as issued, and score them against airport ASOS ob
   python forecast_verify.py score --station KJLN --issue pm
   python forecast_verify.py score --by-station --csv pairs.csv
   python forecast_verify.py status
+  python forecast_verify.py plot --station KJLN               # forecast_KJLN.png
+  python forecast_verify.py score --png scores.png
 
 Sources
   wu    The Weather Company daily forecast (Wunderground / weather.com),
@@ -17,6 +19,9 @@ Sources
   nbm   the National Blend of Models, NBE + NBX text bulletins for the station,
         from NOAA's AWS bucket (to about day 10). Automated guidance, NOT an
         official NWS forecast: a benchmark, and the extension past day 7.
+
+  google  only drawn, by plot --google (GOOGLE_WEATHER_API_KEY), never saved: the
+        Maps Platform terms let daily forecasts be kept for 24 hours only.
 
 How the comparison is kept fair
   - Forecasts are archived as issued. All sources are fetched in the same run,
@@ -75,6 +80,7 @@ DB_PATH = _DB if os.path.isabs(_DB) else os.path.join(
 
 NWS = "https://api.weather.gov"
 WU = "https://api.weather.com/v3/wx/forecast/daily/{}day"
+GOOGLE = "https://weather.googleapis.com/v1/forecast/days:lookup"
 NBM = "https://noaa-nbm-grib2-pds.s3.amazonaws.com"
 NORMALS = "https://noaa-normals-pds.s3.amazonaws.com/normals-daily/1991-2020/access"
 GHCN = "https://noaa-ghcn-pds.s3.amazonaws.com/ghcnd-stations.txt"
@@ -114,7 +120,7 @@ class FetchError(Exception):
     """A failed request. The message never holds the URL (it can carry a key)."""
 
 
-def get(url, params=None, missing_ok=False, timeout=60):
+def get(url, params=None, missing_ok=False, timeout=60, headers=None):
     import requests
     if not hasattr(get, "session"):
         get.session = requests.Session()
@@ -125,7 +131,7 @@ def get(url, params=None, missing_ok=False, timeout=60):
         if attempt:
             time.sleep(2 ** attempt)
         try:
-            r = get.session.get(url, params=params, timeout=timeout)
+            r = get.session.get(url, params=params, timeout=timeout, headers=headers)
         except requests.RequestException as e:
             why = type(e).__name__
             continue
@@ -257,6 +263,25 @@ def fetch_wu(info, days, key):
     r = get(WU.format(days), {"geocode": f"{info['latitude']:.4f},{info['longitude']:.4f}",
                               "format": "json", "units": "e", "language": "en-US", "apiKey": key})
     return parse_wu(r.json())
+
+
+def parse_google(j):
+    """Highs and lows are of Google's day, 7 AM to 7 AM local, not of the day and night parts."""
+    out = []
+    for x in j["forecastDays"]:
+        day = date(*(x["displayDate"][k] for k in ("year", "month", "day")))
+        for element, temp, part in (("max", "maxTemperature", "daytimeForecast"),
+                                    ("min", "minTemperature", "nighttimeForecast")):
+            if "degrees" in x.get(temp, {}):
+                pop = x.get(part, {}).get("precipitation", {}).get("probability", {}).get("percent")
+                out.append((element, day, x[temp]["degrees"], pop))
+    return out
+
+
+def fetch_google(info, key):
+    r = get(GOOGLE, {"location.latitude": f"{info['latitude']:.4f}", "location.longitude": f"{info['longitude']:.4f}",
+                     "days": 10, "pageSize": 10, "unitsSystem": "IMPERIAL"}, headers={"X-Goog-Api-Key": key})
+    return parse_google(r.json())
 
 
 def fetch_nbm_bulletins(now):
@@ -663,6 +688,16 @@ def precipitation_rows(rows, here):
                f"{ratio(hits - chance, called + fell - hits - chance, '{:.2f}'):>7}")
 
 
+def paired_diffs(group, a, b, element):
+    """{valid date: [loss of a - loss of b]} over the cases both have."""
+    diffs = defaultdict(list)
+    for k, c in group.items():
+        if a in c and b in c:
+            ea, eb = c[a] - c["obs"], c[b] - c["obs"]
+            diffs[k[2]].append(ea * ea - eb * eb if element == "wet" else abs(ea) - abs(eb))
+    return diffs
+
+
 def report(cases, sources, title):
     import numpy as np
     rng = np.random.default_rng(0)
@@ -698,11 +733,7 @@ def report(cases, sources, title):
                 print(f"{label(lead):>5}  no case that {', '.join(here)} all have")
             for i, a in enumerate(here):
                 for b in here[i + 1:]:
-                    diffs = defaultdict(list)
-                    for k, c in group.items():
-                        if a in c and b in c:
-                            ea, eb = c[a] - c["obs"], c[b] - c["obs"]
-                            diffs[k[2]].append(ea * ea - eb * eb if element == "wet" else abs(ea) - abs(eb))
+                    diffs = paired_diffs(group, a, b, element)
                     if len(diffs) >= 5:
                         span = 10 if lead == EXTENDED else lead
                         tests[a, b].append((lead, len(diffs), *block_bootstrap(diffs, span, rng)))
@@ -737,12 +768,41 @@ def score(conn, args):
                                 c["persist"], c["climo"]])
         print(f"Forecast/observation pairs: {args.csv}")
     found = sorted({k[0] for g in cases.values() for k in g})
+    if args.png:
+        from forecast_plot import score_png
+        score_png(cases, sources, f"Forecast scores: {', '.join(found)}", args.png)
+        print(f"Plot: {args.png}")
     report(cases, sources, f"{', '.join(found)}   runs: {args.issue}")
     if args.by_station and len(found) > 1:
         for s in found:
             one = {k: {c: v for c, v in g.items() if c[0] == s} for k, g in cases.items()}
             report({k: g for k, g in one.items() if g}, sources, f"{s}   runs: {args.issue}")
     return 0
+
+
+def plot(conn, args):
+    from forecast_plot import forecast_png
+    stations, failed = split(args.station, str.upper), 0
+    if args.out and len(stations) > 1:
+        sys.exit("--out takes one station; without it each gets forecast_STATION.png")
+    key = os.environ.get("GOOGLE_WEATHER_API_KEY")
+    if args.google and not key:
+        sys.exit("--google needs GOOGLE_WEATHER_API_KEY in the environment or .env")
+    for station in stations:
+        info = conn.execute("SELECT * FROM forecast_station WHERE station=?", (station,)).fetchone()
+        out, extra = args.out or f"forecast_{station}.png", {}
+        if args.google and info:
+            try:
+                extra["google"] = fetch_google(info, key)
+            except FetchError as e:
+                print(f"FAILED  {station} google: {e}", file=sys.stderr)
+                failed = 1
+        if info and forecast_png(conn, info, out, extra):
+            print(f"Plot: {out}")
+        else:
+            print(f"{station}: no saved forecasts; run collect first", file=sys.stderr)
+            failed = 1
+    return failed
 
 
 def status(conn, args):
@@ -774,10 +834,15 @@ def main():
     s.add_argument("--issue", choices=("all", "am", "pm"), default="all",
                    help="only forecasts fetched before or after local noon")
     s.add_argument("--csv", help="also write the forecast/observation pairs to this file")
+    s.add_argument("--png", help="also draw the scores to this file")
+    pl = sub.add_parser("plot", help="draw the latest saved forecasts to a PNG")
+    pl.add_argument("--station", required=True, help="station(s), comma-separated")
+    pl.add_argument("--out", help="output file (default: forecast_STATION.png)")
+    pl.add_argument("--google", action="store_true", help="add Google's forecast, fetched now and not saved")
     st = sub.add_parser("status", help="what has been saved")
     for p in (c, s):
         p.add_argument("--sources", default=",".join(SOURCES), help="default: wu,nws,nbm")
-    for p in (c, s, st):
+    for p in (c, s, pl, st):
         p.add_argument("--db", default=DB_PATH, help="SQLite database (default: WEATHER_DB_PATH)")
     args = ap.parse_args()
     unknown = set(split(getattr(args, "sources", ""))) - set(SOURCES)
@@ -785,7 +850,7 @@ def main():
         ap.error(f"unknown source: {', '.join(sorted(unknown))}")
     conn = connect(args.db)
     try:
-        return {"collect": collect, "score": score, "status": status}[args.command](conn, args)
+        return {"collect": collect, "score": score, "plot": plot, "status": status}[args.command](conn, args)
     finally:
         conn.close()
 
