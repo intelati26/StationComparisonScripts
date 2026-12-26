@@ -12,6 +12,7 @@ lows, chance of precipitation) as issued, and score them against airport ASOS ob
   python forecast_verify.py rebuild                           # rework everything from the saved originals
   python forecast_verify.py plot --station KJLN               # forecast_KJLN.png
   python forecast_verify.py score --png scores.png
+  python forecast_verify.py board --station KJLN              # board_KJLN.png: misses so far, latest changes
   python forecast_verify.py stability --station KJLN --png stability.png
 
 Sources
@@ -110,6 +111,7 @@ EXTENDED = 8             # leads from this day on are pooled
 MIN_DATES = 30           # dates needed before a difference is given a verdict
 FDR = 0.05               # false discovery rate across the leads of one comparison
 BOOTSTRAPS = 5000
+CHANGE_HOURS = 6         # the board's change is from the last run at least this much older
 MIN_RUNS = 4             # runs of one date's forecast needed to judge its stability
 WET = {"max": "wet_day", "min": "wet_night"}
 
@@ -582,9 +584,16 @@ def update_truth(conn, info, now, redo=False):
         return 0, 0
     first = min(w[2] for w in wanted) - timedelta(hours=7)
     last = max(w[3] for w in wanted) + timedelta(hours=7)
+    fetch_obs(conn, info, first, min(last, now))
+    fetch_climate_reports(conn, info, first, last)
+    return settle(conn, info, wanted, redo)
+
+
+def fetch_obs(conn, info, first, last):
+    """Save the station's reports between two times."""
     url = f"{NWS}/stations/{info['station']}/observations"
     params = {"start": first.strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "end": min(last, now).strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 500}
+              "end": last.strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 500}
     for _ in range(20):
         j = get(url, params).json()
         with conn:
@@ -599,8 +608,24 @@ def update_truth(conn, info, now, redo=False):
         url, params = (j.get("pagination") or {}).get("next"), None
         if not url or not j["features"] or parse_time(j["features"][-1]["properties"]["timestamp"]) <= first:
             break
-    fetch_climate_reports(conn, info, first, last)
-    return settle(conn, info, wanted, redo)
+
+
+def so_far(conn, info, element, day, now):
+    """The highest or lowest reading, F, of a period that is still running, or
+    whether 0.01 inch has fallen in it yet. None without a reading."""
+    start, end = window(info["tz"], element, day)
+    if element in WET.values():
+        reports = [{"properties": {"timestamp": r[0], "rawMessage": r[1]}} for r in conn.execute(
+            "SELECT time, raw FROM forecast_obs WHERE station=? AND time BETWEEN ? AND ?",
+            (info["station"], start.isoformat(), min(end, now).isoformat()))]
+        if not any(r["properties"]["rawMessage"] for r in reports):
+            return None
+        return wet(reports, set(), element, day, start, end) == 1
+    temps = [c_to_f(r[0]) for r in conn.execute(
+        """SELECT temp_c FROM forecast_obs WHERE station=? AND time BETWEEN ? AND ? AND temp_c IS NOT NULL
+           AND COALESCE(qc, '') NOT IN ('X', 'Q')""",
+        (info["station"], start.isoformat(), min(end, now).isoformat()))]
+    return (max if element == "max" else min)(temps) if temps else None
 
 
 def settle(conn, info, wanted, redo):
@@ -1044,6 +1069,77 @@ def plot(conn, args):
     return failed
 
 
+def board_cells(conn, info, now, ahead, past_days, next_days):
+    """{(source, period, date): cell} for the board. A cell is ("miss", forecast,
+    forecast - observed), ("running", forecast, None), ("waiting", forecast, None)
+    when it is over but not settled, or ("next", forecast, change or None); rain in %. Also {(period, date): observed}, and the run compared with."""
+    station, tz = info["station"], ZoneInfo(info["tz"])
+    today = now.astimezone(tz).date()
+    truth = {(r["element"], r["valid_date"]): r["value"] for r in conn.execute(
+        "SELECT * FROM forecast_truth WHERE station=?", (station,))}
+    runs = defaultdict(dict)                    # (source, period, date): {run: value}
+    for r in conn.execute("SELECT * FROM forecast_issued WHERE station=? AND valid_date>=?",
+                          (station, (today - timedelta(days=past_days)).isoformat())):
+        t = parse_time(r["run_time"])
+        runs[r["source"], r["element"], r["valid_date"]][t] = r["temp_f"]
+        if r["pop"] is not None:
+            runs[r["source"], WET[r["element"]], r["valid_date"]][t] = r["pop"]
+    newest = {s: max(t for k, v in runs.items() if k[0] == s for t in v) for s in {k[0] for k in runs}}
+    before = {}
+    for s, t in newest.items():
+        older = [x for k, v in runs.items() if k[0] == s for x in v if t - x >= timedelta(hours=CHANGE_HOURS)]
+        before[s] = max(older) if older else None
+    cells, observed = {}, {}
+    for back in range(-past_days, next_days + 1):
+        day = today + timedelta(days=back)
+        for period in ("max", "min", *WET.values()):
+            start, end = window(info["tz"], period, day)
+            obs = truth.get((period, day.isoformat()))
+            if obs is not None:
+                observed[period, day] = obs = obs * 100 if period in WET.values() else obs
+            for s in newest:
+                had = runs.get((s, period, day.isoformat()), {})
+                if start > now:
+                    if newest[s] in had:
+                        old = had.get(before[s])
+                        cells[s, period, day] = ("next", had[newest[s]], None if old is None else had[newest[s]] - old)
+                    continue
+                made = [t for t in had if t < start]
+                if obs is None:
+                    if made:
+                        cells[s, period, day] = ("running" if end > now else "waiting", had[max(made)], None)
+                    continue
+                made = [t for t in made if (day - t.astimezone(tz).date()).days >= ahead]
+                # the last forecast made that many days ahead, not an older one
+                if made and (day - max(made).astimezone(tz).date()).days == ahead:
+                    cells[s, period, day] = ("miss", had[max(made)], had[max(made)] - obs)
+    return cells, observed, newest, before
+
+
+def board(conn, args):
+    from forecast_plot import board_png
+    stations, failed = split(args.station, str.upper), 0
+    if args.out and len(stations) > 1:
+        sys.exit("--out takes one station; without it each gets board_STATION.png")
+    now = datetime.now(UTC).replace(microsecond=0)
+    for station in stations:
+        info = conn.execute("SELECT * FROM forecast_station WHERE station=?", (station,)).fetchone()
+        if not info:
+            print(f"{station}: no saved forecasts; run collect first", file=sys.stderr)
+            failed = 1
+            continue
+        if not args.offline:
+            try:
+                update_truth(conn, info, now)
+                fetch_obs(conn, info, now - timedelta(hours=14), now)
+            except FetchError as e:
+                print(f"{station}: drawn without the newest observations ({e})", file=sys.stderr)
+        out = args.out or f"board_{station}.png"
+        board_png(conn, info, now, args.ahead, out)
+        print(f"Board: {out}")
+    return failed
+
+
 def status(conn, args):
     for r in conn.execute("""SELECT station, source, COUNT(DISTINCT run_time) runs, MIN(run_time) a, MAX(run_time) b
                              FROM forecast_issued GROUP BY 1, 2 ORDER BY 1, 2"""):
@@ -1088,11 +1184,16 @@ def main():
     pl.add_argument("--station", required=True, help="station(s), comma-separated")
     pl.add_argument("--out", help="output file (default: forecast_STATION.png)")
     pl.add_argument("--google", action="store_true", help="add Google's forecast, fetched now and not saved")
+    bd = sub.add_parser("board", help="draw the latest misses and the latest forecast changes to a PNG")
+    bd.add_argument("--station", required=True, help="station(s), comma-separated")
+    bd.add_argument("--ahead", type=int, default=1, help="judge the forecasts made this many days ahead (default 1)")
+    bd.add_argument("--offline", action="store_true", help="do not fetch the newest observations")
+    bd.add_argument("--out", help="output file (default: board_STATION.png)")
     st = sub.add_parser("status", help="what has been saved")
     rb = sub.add_parser("rebuild", help="work out forecasts and observed values again from the saved originals")
     for p in (c, s, sb):
         p.add_argument("--sources", default=",".join(SOURCES), help="default: wu,nws,nbm")
-    for p in (c, s, sb, pl, st, rb):
+    for p in (c, s, sb, pl, bd, st, rb):
         p.add_argument("--db", default=DB_PATH, help="SQLite database (default: WEATHER_DB_PATH)")
     args = ap.parse_args()
     unknown = set(split(getattr(args, "sources", ""))) - set(SOURCES)
@@ -1104,7 +1205,7 @@ def main():
         sys.exit("Python has no time zone data here. Run: pip install tzdata")
     conn = connect(args.db)
     try:
-        return {"collect": collect, "score": score, "stability": stability, "plot": plot,
+        return {"collect": collect, "score": score, "stability": stability, "plot": plot, "board": board,
                 "status": status, "rebuild": rebuild}[args.command](conn, args)
     finally:
         conn.close()
