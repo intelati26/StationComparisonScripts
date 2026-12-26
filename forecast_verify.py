@@ -537,6 +537,9 @@ def update_truth(conn, info, now, redo=False):
                 conn.execute("INSERT OR REPLACE INTO forecast_truth VALUES (?,?,?,?,?)",
                              (info["station"], element, day.isoformat(), *found))
                 saved += 1
+            elif redo:          # what was saved cannot be confirmed: later runs try it again
+                conn.execute("DELETE FROM forecast_truth WHERE station=? AND element=? AND valid_date=?",
+                             (info["station"], element, day.isoformat()))
     return saved, len(wanted) - saved
 
 
