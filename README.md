@@ -19,6 +19,9 @@ Set of scripts to compare a personal weather station to observations/other stati
 ### Forecasting
 - `hyperlocal/coldpool.py` — Valley cold-air-pool low-temperature prediction, fitted to the database (see `hyperlocal/README.md`)
 
+### Forecast Verification
+- `forecast_verify.py` — Archives Wunderground (The Weather Company), NWS point and NBM forecasts as issued and scores them against airport ASOS observations (see "Forecast comparison" below)
+
 ### Shared Library
 - `weather_common.py` — Common utilities for database operations, data fetching, and parsing
 
@@ -85,6 +88,29 @@ Inside each tier the point value is tried from a web API before the GRIB downloa
 ### Collection notes
 - Ambient: the API answers an empty page for an `endDate` inside an outage in the station's record (a power or network outage). `fetch_ambient_station` retries the page, then steps a day back and continues (`AMBIENT_MAX_GAP_DAYS`, 30 empty days in a row end the history), so one outage no longer ends a deep backfill.
 - Wunderground: HTTP 401 "API key is throttled" is the daily call limit. `collect_wunderground.py` stops cleanly (exit code 3) with what it saved kept; run it again after the reset. A 204 (the station sent nothing that day) is not an error; 429/5xx are retried.
+
+### Forecast comparison
+Is Wunderground's forecast better than the NWS point forecast? `forecast_verify.py` saves both as issued, twice a day, and scores highs, overnight lows and precipitation (yes/no) by days ahead. It needs `requests` (and `numpy` to score) and `WUNDERGROUND_API_KEY`; not the `AMBIENT_*` settings.
+
+```bash
+python forecast_verify.py collect --station KJLN              # the station is the truth and the forecast point
+python forecast_verify.py collect --station KJLN,KSGF,KDEN    # several cities, same run
+python forecast_verify.py status
+python forecast_verify.py score --station KJLN                # --issue am|pm, --by-station, --csv pairs.csv
+```
+
+Crontab, in Central time. Before 6 AM and before 6 PM standard time, so that the day's (or night's) windows are still ahead:
+```
+40 5  * * * cd /path/to/StationComparisonScripts && python forecast_verify.py collect --station KJLN,KSGF >> forecast_verify.log 2>&1
+10 17 * * * cd /path/to/StationComparisonScripts && python forecast_verify.py collect --station KJLN,KSGF >> forecast_verify.log 2>&1
+```
+
+- Reach: Wunderground 5 days (`--wu-days 7` or `10` if the key allows it), NWS 7 to 7.5 days, NBM about 10. The NBM is automated guidance, not an official NWS forecast. Days 8-10 are pooled.
+- One Wunderground call per station and run.
+- Forecasts cannot be backfilled: a missed run is lost. Observations can, for about 6 days.
+- No verdict before 30 dates. More cities steady the averages, but the same day in nearby cities is not independent evidence, so far-apart ones add more. The interval counts dates, not cases.
+- Stations: ASOS sites in the contiguous US. Those with an NWS climate report (KJLN and most larger airports) lose the fewest observations.
+- The method is at the top of the script.
 
 ### Advanced Usage
 ```bash
