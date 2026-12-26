@@ -105,6 +105,7 @@ Crontab, in Central time. Before 6 AM and before 6 PM standard time, so that the
 10 17 * * * cd /path/to/StationComparisonScripts && python forecast_verify.py collect --station KJLN,KSGF >> forecast_verify.log 2>&1
 ```
 
+- Stability: `stability --station KJLN --png stability.png` measures how much each source's forecast for one date jumps around from run to run (Flip-Flop Index, mean and biggest change, and how much of the movement helped), on the same runs for every source. It needs no observations, only four runs before a date arrives. Read it next to the accuracy: a forecast that never changes is perfectly stable.
 - PNGs (`forecast_plot.py`, needs `matplotlib`): `plot --station KJLN` draws the latest saved forecasts after the last few observed days; `score --png scores.png` draws the scores. `plot --google` adds Google's forecast (`GOOGLE_WEATHER_API_KEY`), fetched on the spot and not saved, because its terms allow daily forecasts to be kept for 24 hours only.
 - Reach: Wunderground 5 days (`--wu-days 7` or `10` if the key allows it), NWS 7 to 7.5 days, NBM about 10. The NBM is automated guidance, not an official NWS forecast. Days 8-10 are pooled.
 - One Wunderground call per station and run.

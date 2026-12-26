@@ -2,6 +2,7 @@
 forecast_plot.py -- the PNGs of forecast_verify.py:
   python forecast_verify.py plot --station KJLN      the latest saved forecasts
   python forecast_verify.py score --png scores.png   the scores so far
+  python forecast_verify.py stability --png s.png    how each date's forecast moved
 """
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -176,3 +177,50 @@ def score_png(cases, sources, title, out):
     fig.tight_layout(rect=(0, 0, 1, 0.92), h_pad=2)
     fig.savefig(out, dpi=150, facecolor="white")
     plt.close(fig)
+
+
+def stability_png(histories, truth, station, out, panels=6):
+    """One panel a date: each source's forecast of it, run by run, and what happened."""
+    days = {p: sorted({k[2] for k, runs in histories.items() if k[:2] == (station, p) and len(runs) >= fv.MIN_RUNS})
+            for p in ("max", "min")}
+    known = [d for d in days["max"] if (station, "max", d) in truth]
+    # the latest dates already observed; before there are any, the first ones coming
+    show = known[-panels:] if known else days["max"][:panels]
+    if not show:
+        return False
+    fig, axes = plt.subplots(3, len(show), figsize=(2.5 * len(show) + 1.5, 8.6), sharex=True, sharey="row", squeeze=False)
+    names = {}
+    for row, (period, title) in enumerate((("max", "High, F"), ("min", "Overnight low, F"),
+                                           ("wet_day", "Chance of rain by day, %"))):
+        for col, day in enumerate(show):
+            ax, d = axes[row][col], date.fromisoformat(day)
+            _axes(ax, f"{d:%a} {d.month}/{d.day}" if row == 0 else "")
+            runs = histories.get((station, period, day), {})
+            start = datetime(d.year, d.month, d.day, 12, tzinfo=fv.UTC)
+            for s, (name, color, marker) in STYLE.items():
+                pts = [((t - start).total_seconds() / 86400, runs[t][s]) for t in sorted(runs) if s in runs[t]]
+                if pts:
+                    names[name], = ax.plot(*zip(*pts), color=color, marker=marker, markersize=5, linewidth=2,
+                                           markeredgecolor="white", markeredgewidth=0.6)
+            obs = truth.get((station, period, day))
+            if obs is not None and period != "wet_day":
+                names["Observed"] = ax.axhline(obs, color=INK, linewidth=1.3, linestyle=(0, (5, 3)))
+                ax.annotate(f"{obs:.0f}", (0.02, obs), xycoords=("axes fraction", "data"), xytext=(0, 3),
+                            textcoords="offset points", fontsize=9, color=INK, path_effects=HALO)
+            elif obs is not None:
+                ax.text(0.03, 0.96, "0.01 in or more" if obs else "none, or a trace", transform=ax.transAxes, va="top", fontsize=9, color=INK)
+            if period == "wet_day":
+                ax.set_ylim(0, 105)
+                ax.set_xlabel("days before", fontsize=9, color=SOFT)
+                ax.xaxis.set_major_formatter(lambda v, _: f"{abs(v):g}")
+        axes[row][0].set_ylabel(title, fontsize=10, color=INK)
+    fig.text(0.02, 0.985, f"{station}: how the forecast for each date moved", va="top", fontsize=14,
+             fontweight="bold", color=INK)
+    fig.text(0.02, 0.93, "Each panel is one date; time runs left to right, up to the date itself. "
+             "A useful forecast settles early and stays put.", fontsize=9.5, color=SOFT)
+    fig.legend(names.values(), names.keys(), loc="upper right", bbox_to_anchor=(0.99, 0.99), ncol=len(names),
+               frameon=False, fontsize=9.5, labelcolor=INK)
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    fig.savefig(out, dpi=150, facecolor="white")
+    plt.close(fig)
+    return True

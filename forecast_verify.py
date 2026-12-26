@@ -11,6 +11,7 @@ lows, chance of precipitation) as issued, and score them against airport ASOS ob
   python forecast_verify.py status
   python forecast_verify.py plot --station KJLN               # forecast_KJLN.png
   python forecast_verify.py score --png scores.png
+  python forecast_verify.py stability --station KJLN --png stability.png
 
 Sources
   wu    The Weather Company daily forecast (Wunderground / weather.com),
@@ -49,6 +50,17 @@ How the comparison is kept fair
     bootstrap over valid DATES, so neighbouring days, the two runs a day and
     nearby cities do not pass for independent evidence (after Hamill 1999).
     P-values are screened for false discovery across leads (Wilks 2016).
+
+Stability: how much the forecast for one date moves about from run to run
+  - change     mean size of a run-to-run change
+  - flip-flop  the Flip-Flop Index: (sum of the changes - range) / (runs - 2).
+               0 for a forecast that only ever moves one way, however far, so a
+               steady march to the right answer costs nothing; going back and
+               forth does. (As in the "scores" package, flip_flop_index.)
+  - biggest    the largest single change, averaged over dates
+  - helped     of all the movement, the share that went toward what happened
+  Read it next to the accuracy: a forecast of the normals would be perfectly
+  stable and useless. Every source is judged on the same runs.
 
 Days ahead: 1 = tomorrow's high, 1.5 = tomorrow night's low, 0.5 = tonight.
 For precipitation a day and the night after it are counted together.
@@ -90,6 +102,7 @@ EXTENDED = 8             # leads from this day on are pooled
 MIN_DATES = 30           # dates needed before a difference is given a verdict
 FDR = 0.05               # false discovery rate across the leads of one comparison
 BOOTSTRAPS = 5000
+MIN_RUNS = 4             # runs of one date's forecast needed to judge its stability
 WET = {"max": "wet_day", "min": "wet_night"}
 
 SCHEMA = """
@@ -347,6 +360,11 @@ def signed(group):
     return (-1 if group[0] == "1" else 1) * int(group[1:]) / 10
 
 
+def six_hourly(t):
+    """The scheduled 6-hourly report (about 05:53, 11:53, 17:53, 23:53Z), not a special after it."""
+    return t.minute >= 40 and t.hour % 6 == 5
+
+
 def parse_obs(features):
     """exact: {time: F} from tenths; coarse: {time: F} from all readings;
     six: [(time, max F or None, min F or None)] from the 6-hour groups."""
@@ -366,9 +384,10 @@ def parse_obs(features):
             exact[t] = c_to_f(signed(m.group(1)))
             if raw.startswith(("METAR", "K", "P")):
                 minutes[t.minute] += 1
-            hi = re.search(r" 1([01]\d{3})\b", remarks)
-            lo = re.search(r" 2([01]\d{3})\b", remarks)
-            if (hi or lo) and (t + timedelta(minutes=20)).hour % 6 == 0:
+            # a space must follow: "PK WND 20031/1656" is wind, not a minimum
+            hi = re.search(r" 1([01]\d{3})(?= |$)", remarks)
+            lo = re.search(r" 2([01]\d{3})(?= |$)", remarks)
+            if (hi or lo) and six_hourly(t):
                 six.append((t, c_to_f(signed(hi.group(1))) if hi else None,
                             c_to_f(signed(lo.group(1))) if lo else None))
         elif temp["value"] is not None and not raw:
@@ -474,15 +493,15 @@ def wet(features, dry_dates, element, day, start, end):
             return 1
         # the full 6-hourly report carries the max/min groups; without a
         # precipitation group it says that none fell
-        if (t + timedelta(minutes=20)).hour % 6 == 0 and re.search(r" 1[01]\d{3} 2[01]\d{3}\b", remarks):
-            dry_blocks.add((t + timedelta(minutes=20)).hour)
+        if six_hourly(t) and re.search(r" 1[01]\d{3} 2[01]\d{3}(?= |$)", remarks):
+            dry_blocks.add(t.hour)
     # a 12-hour day lies inside one calendar day, a night in two
     dates = {day} if element == "wet_day" else {day, day + timedelta(days=1)}
     return 0 if len(dry_blocks) == 2 or dates <= dry_dates else None
 
 
-def update_truth(conn, info, now):
-    have = {(r["element"], r["valid_date"]) for r in conn.execute(
+def update_truth(conn, info, now, redo=False):
+    have = set() if redo else {(r["element"], r["valid_date"]) for r in conn.execute(
         "SELECT element, valid_date FROM forecast_truth WHERE station=?", (info["station"],))}
     today, wanted = now.astimezone(ZoneInfo(info["tz"])).date(), []
     for back in range(0, 7):                            # the API keeps about a week
@@ -570,7 +589,7 @@ def collect(conn, args):
                     [(source, station, now.isoformat(), e, d.isoformat(), t, p, issued) for e, d, t, p in rows])
             print(f"  {source:<4}{len(rows):3d} periods, to {max(r[1] for r in rows)}")
         try:
-            saved, holes = update_truth(conn, info, now)
+            saved, holes = update_truth(conn, info, now, args.redo_obs)
             print(f"  obs {saved:3d} new observed values" + (f", {holes} not settled yet (gaps in the observations)" if holes else ""))
             load_normals(conn, info)
         except FetchError as e:
@@ -780,6 +799,101 @@ def score(conn, args):
     return 0
 
 
+def load_histories(conn, stations, sources, issue):
+    """{(station, period, valid date): {run time: {source: value}}}, runs made before
+    the period began; temperatures in F, precipitation chances in %."""
+    zones = {r["station"]: r["tz"] for r in conn.execute("SELECT * FROM forecast_station")}
+    out = defaultdict(lambda: defaultdict(dict))
+    for r in conn.execute("SELECT * FROM forecast_issued"):
+        s = r["station"]
+        if r["source"] not in sources or (stations and s not in stations):
+            continue
+        run, day = parse_time(r["run_time"]), date.fromisoformat(r["valid_date"])
+        half = "am" if run.astimezone(ZoneInfo(zones[s])).hour < 12 else "pm"
+        if issue not in ("all", half):
+            continue
+        for period, value in ((r["element"], r["temp_f"]), (WET[r["element"]], r["pop"])):
+            if value is not None and run < window(zones[s], period, day)[0]:
+                out[s, period, r["valid_date"]][run][r["source"]] = value
+    return out
+
+
+def flip_flop(x):
+    changes = sum(abs(b - a) for a, b in zip(x, x[1:]))
+    return (changes - (max(x) - min(x))) / (len(x) - 2)
+
+
+def stability_rows(histories, sources, periods, truth):
+    """[(valid date, runs, {source: (mean change, flip-flop, biggest, movement, movement that helped)})]"""
+    out = []
+    for (station, period, day), runs in histories.items():
+        if period not in periods:
+            continue
+        common = [runs[t] for t in sorted(runs) if all(s in runs[t] for s in sources)]
+        if len(common) < MIN_RUNS:
+            continue
+        obs, stats = truth.get((station, period, day)), {}
+        if obs is not None and period in WET.values():
+            obs *= 100
+        for s in sources:
+            x = [c[s] for c in common]
+            steps = [abs(b - a) for a, b in zip(x, x[1:])]
+            net = None if obs is None else abs(x[0] - obs) - abs(x[-1] - obs)
+            stats[s] = (sum(steps) / len(steps), flip_flop(x), max(steps), sum(steps), net)
+        out.append((day, len(common), stats))
+    return out
+
+
+def stability(conn, args):
+    import numpy as np
+    stations, sources = split(args.station, str.upper), split(args.sources)
+    histories = load_histories(conn, stations, sources, args.issue)
+    present = [s for s in sources if any(s in v for h in histories.values() for v in h.values())]
+    truth = {(r["station"], r["element"], r["valid_date"]): r["value"]
+             for r in conn.execute("SELECT * FROM forecast_truth")}
+    # Wunderground stops at day 5: the others get a table of their full reach too
+    groups = [present] + ([[s for s in present if s != "wu"]] if "wu" in present and len(present) > 1 else [])
+    rng, printed = np.random.default_rng(0), False
+    for group in groups:
+        for name, periods, unit in (("HIGHS", ("max",), "F"), ("OVERNIGHT LOWS", ("min",), "F"),
+                                    ("CHANCE OF PRECIPITATION", tuple(WET.values()), "percentage points")):
+            rows = stability_rows(histories, group, periods, truth) if group else []
+            if not rows:
+                continue
+            printed = True
+            print(f"\n{name} ({unit})   {len(rows)} forecast periods on {len({r[0] for r in rows})} dates, "
+                  f"{sum(r[1] for r in rows) / len(rows):.0f} runs each")
+            print(f"  {'':<8}{'change':>8}{'flip-flop':>11}{'biggest':>9}{'helped':>8}")
+            for s in group:
+                v = [r[2][s] for r in rows]
+                known = [x for x in v if x[4] is not None]
+                moved = sum(x[3] for x in known)
+                # net gain = helped - hurt, movement = helped + hurt
+                helped = f"{(1 + sum(x[4] for x in known) / moved) / 2:8.0%}" if moved else f"{'--':>8}"
+                print(f"  {s:<8}{np.mean([x[0] for x in v]):8.2f}{np.mean([x[1] for x in v]):11.2f}"
+                      f"{np.mean([x[2] for x in v]):9.2f}{helped}")
+            for i, a in enumerate(group):
+                for b in group[i + 1:]:
+                    diffs = defaultdict(list)
+                    for day, _, st in rows:
+                        diffs[day].append(st[a][1] - st[b][1])
+                    if len(diffs) < 5:
+                        continue
+                    mean, lo, hi, p = block_bootstrap(diffs, 5, rng)
+                    verdict = (f"too early to say ({len(diffs)} of {MIN_DATES} dates)" if len(diffs) < MIN_DATES
+                               else "no clear difference" if p > 0.05 else f"{a if mean < 0 else b} steadier")
+                    print(f"  flip-flop, {a} minus {b}: {mean:+.2f} [{lo:+.2f}, {hi:+.2f}]  p={p:.3f}  {verdict}")
+    if not printed:
+        print(f"Nothing to judge yet: it takes {MIN_RUNS} runs before a date arrives (two days of collecting).")
+        return 0
+    if args.png:
+        from forecast_plot import stability_png
+        station = stations[0] if stations else sorted(k[0] for k in histories)[0]
+        if stability_png(histories, truth, station, args.png):
+            print(f"\nPlot ({station}): {args.png}")
+    return 0
+
+
 def plot(conn, args):
     from forecast_plot import forecast_png
     stations, failed = split(args.station, str.upper), 0
@@ -827,6 +941,8 @@ def main():
     c.add_argument("--station", required=True, help="ASOS station(s), comma-separated, e.g. KJLN,KSGF")
     c.add_argument("--wu-days", type=int, choices=(5, 7, 10), default=5,
                    help="length of the Wunderground forecast; more than 5 may need a paid key (default 5)")
+    c.add_argument("--redo-obs", action="store_true",
+                   help="work out the last 6 days' observed values again, replacing the saved ones")
     c.add_argument("--pause", type=float, default=0.5, help="seconds between stations (default 0.5)")
     s = sub.add_parser("score", help="score the saved forecasts")
     s.add_argument("--station", help="only these stations (default: all, pooled)")
@@ -835,14 +951,19 @@ def main():
                    help="only forecasts fetched before or after local noon")
     s.add_argument("--csv", help="also write the forecast/observation pairs to this file")
     s.add_argument("--png", help="also draw the scores to this file")
+    sb = sub.add_parser("stability", help="how much each forecast jumps around from run to run")
+    sb.add_argument("--station", help="only these stations (default: all, pooled)")
+    sb.add_argument("--issue", choices=("all", "am", "pm"), default="all",
+                    help="only forecasts fetched before or after local noon")
+    sb.add_argument("--png", help="also draw how the latest dates' forecasts moved (the first station)")
     pl = sub.add_parser("plot", help="draw the latest saved forecasts to a PNG")
     pl.add_argument("--station", required=True, help="station(s), comma-separated")
     pl.add_argument("--out", help="output file (default: forecast_STATION.png)")
     pl.add_argument("--google", action="store_true", help="add Google's forecast, fetched now and not saved")
     st = sub.add_parser("status", help="what has been saved")
-    for p in (c, s):
+    for p in (c, s, sb):
         p.add_argument("--sources", default=",".join(SOURCES), help="default: wu,nws,nbm")
-    for p in (c, s, pl, st):
+    for p in (c, s, sb, pl, st):
         p.add_argument("--db", default=DB_PATH, help="SQLite database (default: WEATHER_DB_PATH)")
     args = ap.parse_args()
     unknown = set(split(getattr(args, "sources", ""))) - set(SOURCES)
@@ -850,7 +971,8 @@ def main():
         ap.error(f"unknown source: {', '.join(sorted(unknown))}")
     conn = connect(args.db)
     try:
-        return {"collect": collect, "score": score, "plot": plot, "status": status}[args.command](conn, args)
+        return {"collect": collect, "score": score, "stability": stability, "plot": plot,
+                "status": status}[args.command](conn, args)
     finally:
         conn.close()
 
