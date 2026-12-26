@@ -84,7 +84,7 @@ import time
 import zlib
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     from dotenv import find_dotenv, load_dotenv
@@ -1098,6 +1098,10 @@ def main():
     unknown = set(split(getattr(args, "sources", ""))) - set(SOURCES)
     if unknown:
         ap.error(f"unknown source: {', '.join(sorted(unknown))}")
+    try:
+        ZoneInfo("America/Chicago")
+    except ZoneInfoNotFoundError:           # Termux and Windows come without the time zone data
+        sys.exit("Python has no time zone data here. Run: pip install tzdata")
     conn = connect(args.db)
     try:
         return {"collect": collect, "score": score, "stability": stability, "plot": plot,

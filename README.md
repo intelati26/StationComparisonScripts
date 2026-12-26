@@ -90,7 +90,7 @@ Inside each tier the point value is tried from a web API before the GRIB downloa
 - Wunderground: HTTP 401 "API key is throttled" is the daily call limit. `collect_wunderground.py` stops cleanly (exit code 3) with what it saved kept; run it again after the reset. A 204 (the station sent nothing that day) is not an error; 429/5xx are retried.
 
 ### Forecast comparison
-Is Wunderground's forecast better than the NWS point forecast? `forecast_verify.py` saves both as issued, twice a day, and scores highs, overnight lows and precipitation (yes/no) by days ahead. It needs `requests` (and `numpy` to score) and `WUNDERGROUND_API_KEY`; not the `AMBIENT_*` settings.
+Is Wunderground's forecast better than the NWS point forecast? `forecast_verify.py` saves both as issued, twice a day, and scores highs, overnight lows and precipitation (yes/no) by days ahead. It needs Python 3.9+, `requests` (and `numpy` to score; on Termux and Windows also `tzdata`) and `WUNDERGROUND_API_KEY`; not the `AMBIENT_*` settings.
 
 ```bash
 python forecast_verify.py collect --station KJLN              # the station is the truth and the forecast point
