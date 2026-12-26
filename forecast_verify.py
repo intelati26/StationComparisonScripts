@@ -9,6 +9,7 @@ lows, chance of precipitation) as issued, and score them against airport ASOS ob
   python forecast_verify.py score --station KJLN --issue pm
   python forecast_verify.py score --by-station --csv pairs.csv
   python forecast_verify.py status
+  python forecast_verify.py rebuild                           # rework everything from the saved originals
   python forecast_verify.py plot --station KJLN               # forecast_KJLN.png
   python forecast_verify.py score --png scores.png
   python forecast_verify.py stability --station KJLN --png stability.png
@@ -23,6 +24,11 @@ Sources
 
   google  only drawn, by plot --google (GOOGLE_WEATHER_API_KEY), never saved: the
         Maps Platform terms let daily forecasts be kept for 24 hours only.
+
+Everything is kept: each source's whole answer (forecast_raw, compressed; for
+the NWS also the gridpoint data: wind, gusts, sky, rain, snow, ice...) and the
+station's reports (forecast_obs). It is saved before it is read, so a mistake
+in reading it loses nothing: fix it and run rebuild.
 
 How the comparison is kept fair
   - Forecasts are archived as issued. All sources are fetched in the same run,
@@ -68,12 +74,14 @@ For precipitation a day and the night after it are counted together.
 import argparse
 import csv
 import io
+import json
 import math
 import os
 import re
 import sqlite3
 import sys
 import time
+import zlib
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -126,6 +134,16 @@ CREATE TABLE IF NOT EXISTS forecast_truth (
 CREATE TABLE IF NOT EXISTS forecast_normals (
     station TEXT NOT NULL, mmdd TEXT NOT NULL, tmax REAL, tmin REAL,
     PRIMARY KEY (station, mmdd));
+CREATE TABLE IF NOT EXISTS forecast_raw (
+    source TEXT NOT NULL,            -- wu, nws, nws_grid, nbm; cli = NWS climate reports
+    station TEXT NOT NULL,
+    run_time TEXT NOT NULL,          -- as in forecast_issued; for cli, the report's id
+    body BLOB NOT NULL,              -- the answer as received, zlib-compressed (raw_text())
+    PRIMARY KEY (source, station, run_time));
+CREATE TABLE IF NOT EXISTS forecast_obs (
+    station TEXT NOT NULL, time TEXT NOT NULL,       -- UTC
+    temp_c REAL, qc TEXT, raw TEXT,  -- raw: the METAR, when the API has it
+    PRIMARY KEY (station, time));
 """
 
 
@@ -166,6 +184,16 @@ def connect(path):
     conn.executescript(SCHEMA)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def save_raw(conn, source, station, run_time, text):
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO forecast_raw VALUES (?,?,?,?)",
+                     (source, station, run_time, zlib.compress(text.encode(), 9)))
+
+
+def raw_text(body):
+    return zlib.decompress(body).decode()
 
 
 def parse_time(s):
@@ -240,11 +268,11 @@ def load_normals(conn, info):
 
 
 # --------------------------------------------------------------- forecasts
-# Each returns (source's issue time, [(element, valid date, temp F, PoP %)]).
+# Each source's answer is fetched as text, saved, and then read by its parser,
+# which returns (source's issue time, [(element, valid date, temp F, PoP %)]).
 
-def fetch_nws(info):
-    p = get(info["forecast_url"]).json()["properties"]
-    out = []
+def parse_nws(text, info):
+    p, out = json.loads(text)["properties"], []
     for x in p["periods"]:
         start = datetime.fromisoformat(x["startTime"])
         day = start.date()
@@ -258,7 +286,8 @@ def fetch_nws(info):
     return p["updateTime"], out
 
 
-def parse_wu(j):
+def parse_wu(text, info):
+    j = json.loads(text)
     part, out = j["daypart"][0], []
     for i, valid in enumerate(j["validTimeLocal"]):
         for k, element in ((2 * i, "max"), (2 * i + 1, "min")):
@@ -275,7 +304,7 @@ def parse_wu(j):
 def fetch_wu(info, days, key):
     r = get(WU.format(days), {"geocode": f"{info['latitude']:.4f},{info['longitude']:.4f}",
                               "format": "json", "units": "e", "language": "en-US", "apiKey": key})
-    return parse_wu(r.json())
+    return r.text
 
 
 def parse_google(j):
@@ -315,9 +344,21 @@ def fetch_nbm_bulletins(now):
     raise FetchError("no NBM bulletins in the last 30 hours")
 
 
-def parse_nbm(run, texts, info):
-    out = {}
+def nbm_blocks(run, texts, info):
+    """The station's own part of the bulletins, as JSON."""
+    blocks = []
     for text in texts:
+        m = re.search(rf"^ *{re.escape(info['station'])} +NBM.*$", text, re.M)
+        if m:
+            end = re.search(r"^ *\S+ +NBM .*GUIDANCE", text[m.end():m.end() + 20000], re.M)
+            blocks.append(text[m.start():m.end() + (end.start() if end else 6000)].rstrip() + "\n")
+    return json.dumps({"run": run.isoformat(), "blocks": blocks})
+
+
+def parse_nbm(text, info):
+    saved, out = json.loads(text), {}
+    run = parse_time(saved["run"])
+    for text in saved["blocks"]:
         m = re.search(rf"^ *{re.escape(info['station'])} +NBM.*$", text, re.M)
         if not m:
             continue
@@ -348,6 +389,23 @@ def parse_nbm(run, texts, info):
     if not out:
         raise FetchError(f"NBM: {info['station']} is not in the bulletins")
     return run.isoformat(), [(e, d, t, p) for (e, d), (t, p) in out.items()]
+
+
+PARSERS = {"wu": parse_wu, "nws": parse_nws, "nbm": parse_nbm}
+
+
+def save_forecast(conn, source, info, run_time, text):
+    """Read one saved answer into forecast_issued: (issue time, rows)."""
+    try:
+        issued, rows = PARSERS[source](text, info)
+        rows = [(source, info["station"], run_time, e, d.isoformat(), float(t), p, issued) for e, d, t, p in rows]
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        raise FetchError(f"could not read the answer ({type(e).__name__}: {e}); it is saved, for rebuild") from None
+    if not rows:
+        raise FetchError("the answer holds no forecast; it is saved, for rebuild")
+    with conn:
+        conn.executemany("INSERT OR REPLACE INTO forecast_issued VALUES (?,?,?,?,?,?,?,?)", rows)
+    return issued, rows
 
 
 # ------------------------------------------------------------------- truth
@@ -398,16 +456,25 @@ def parse_obs(features):
     return exact, coarse, six
 
 
-def climate_reports(info, first, last):
-    """{(element, time): F}, the timed extremes in the NWS daily climate reports
-    (CLI), and the set of dates they give as dry. They come from the ASOS
-    itself, so they survive a lost METAR."""
-    listing = get(f"{NWS}/products/types/CLI/locations/{info['station'][1:]}", missing_ok=True)
+def fetch_climate_reports(conn, info, first, last):
+    """Save the NWS daily climate reports (CLI) that are not saved yet."""
+    station = info["station"]
+    have = {r[0] for r in conn.execute("SELECT run_time FROM forecast_raw WHERE source='cli' AND station=?", (station,))}
+    listing = get(f"{NWS}/products/types/CLI/locations/{station[1:]}", missing_ok=True)
+    for x in listing.json()["@graph"] if listing else []:
+        key = f"{x['issuanceTime']} {x['id']}"
+        if key not in have and first < parse_time(x["issuanceTime"]) < last + timedelta(days=1):
+            save_raw(conn, "cli", station, key, get(f"{NWS}/products/{x['id']}").json()["productText"])
+
+
+def climate_reports(conn, info):
+    """{(element, time): F}, the timed extremes in the saved climate reports,
+    and the set of dates they give as dry. They come from the ASOS itself, so
+    they survive a lost METAR."""
     latest = {}
-    for x in sorted(listing.json()["@graph"] if listing else [], key=lambda x: x["issuanceTime"]):
-        if not first < parse_time(x["issuanceTime"]) < last + timedelta(days=1):
-            continue
-        text = get(f"{NWS}/products/{x['id']}").json()["productText"]
+    for r in conn.execute("SELECT body FROM forecast_raw WHERE source='cli' AND station=? ORDER BY run_time",
+                          (info["station"],)):
+        text = raw_text(r["body"])
         m = re.search(r"CLIMATE SUMMARY FOR (\w+ \d+,? \d{4})", text)
         if m:                                           # a later report replaces an earlier one
             latest[datetime.strptime(m.group(1).replace(",", ""), "%B %d %Y")] = text
@@ -515,32 +582,86 @@ def update_truth(conn, info, now, redo=False):
         return 0, 0
     first = min(w[2] for w in wanted) - timedelta(hours=7)
     last = max(w[3] for w in wanted) + timedelta(hours=7)
-    features, url = [], f"{NWS}/stations/{info['station']}/observations"
+    url = f"{NWS}/stations/{info['station']}/observations"
     params = {"start": first.strftime("%Y-%m-%dT%H:%M:%SZ"),
               "end": min(last, now).strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 500}
     for _ in range(20):
         j = get(url, params).json()
-        features += j["features"]
+        with conn:
+            for f in j["features"]:
+                p = f["properties"]
+                # a later answer may have lost the METAR that an earlier one had
+                conn.execute("""INSERT INTO forecast_obs VALUES (?,?,?,?,?) ON CONFLICT (station, time) DO UPDATE SET
+                                temp_c = COALESCE(excluded.temp_c, temp_c), qc = excluded.qc,
+                                raw = COALESCE(excluded.raw, raw)""",
+                             (info["station"], parse_time(p["timestamp"]).isoformat(), p["temperature"]["value"],
+                              p["temperature"].get("qualityControl"), p.get("rawMessage") or None))
         url, params = (j.get("pagination") or {}).get("next"), None
         if not url or not j["features"] or parse_time(j["features"][-1]["properties"]["timestamp"]) <= first:
             break
-    obs, saved = parse_obs(features), 0
-    reports, dry_dates = climate_reports(info, first, last)
+    fetch_climate_reports(conn, info, first, last)
+    return settle(conn, info, wanted, redo)
+
+
+def settle(conn, info, wanted, redo):
+    """Work out the wanted windows from the saved reports: (settled, not settled)."""
+    station, saved = info["station"], 0
+    reports, dry_dates = climate_reports(conn, info)
     with conn:
         for element, day, start, end in wanted:
+            features = [{"properties": {"timestamp": r["time"], "rawMessage": r["raw"],
+                                        "temperature": {"value": r["temp_c"], "qualityControl": r["qc"]}}}
+                        for r in conn.execute("SELECT * FROM forecast_obs WHERE station=? AND time BETWEEN ? AND ?",
+                                              (station, (start - timedelta(hours=7)).isoformat(),
+                                               (end + timedelta(hours=7)).isoformat()))]
             if element in WET.values():
                 value = wet(features, dry_dates, element, day, start, end)
                 found = None if value is None else (value, None)
             else:
-                found = extreme(obs, reports, element, start, end)
+                found = extreme(parse_obs(features), reports, element, start, end)
             if found:
                 conn.execute("INSERT OR REPLACE INTO forecast_truth VALUES (?,?,?,?,?)",
-                             (info["station"], element, day.isoformat(), *found))
+                             (station, element, day.isoformat(), *found))
                 saved += 1
-            elif redo:          # what was saved cannot be confirmed: later runs try it again
+            elif redo and features:     # what was saved cannot be confirmed
                 conn.execute("DELETE FROM forecast_truth WHERE station=? AND element=? AND valid_date=?",
-                             (info["station"], element, day.isoformat()))
+                             (station, element, day.isoformat()))
     return saved, len(wanted) - saved
+
+
+def rebuild(conn, args):
+    """Read every saved original again: the forecasts, and the observed values."""
+    failures = 0
+    info = {r["station"]: r for r in conn.execute("SELECT * FROM forecast_station")}
+    counts = defaultdict(int)
+    for source, station, run_time in conn.execute(
+            "SELECT source, station, run_time FROM forecast_raw ORDER BY 1, 2, 3").fetchall():
+        if source not in PARSERS:
+            continue
+        body = conn.execute("SELECT body FROM forecast_raw WHERE source=? AND station=? AND run_time=?",
+                            (source, station, run_time)).fetchone()[0]
+        try:
+            save_forecast(conn, source, info[station], run_time, raw_text(body))
+            counts[source] += 1
+        except FetchError as e:
+            print(f"FAILED  {station} {source} {run_time}: {e}", file=sys.stderr)
+            failures += 1
+    print("Forecasts read again: " + (", ".join(f"{s} {n}" for s, n in counts.items()) or "none saved"))
+    for station, i in info.items():
+        first, last = conn.execute("SELECT MIN(time), MAX(time) FROM forecast_obs WHERE station=?", (station,)).fetchone()
+        if not first:
+            continue
+        first, last, wanted = parse_time(first), parse_time(last), []
+        day = first.astimezone(ZoneInfo(i["tz"])).date() - timedelta(days=1)
+        while day <= last.date():
+            for element in ("max", "min", *WET.values()):
+                start, end = window(i["tz"], element, day)
+                if start >= first and end <= last:
+                    wanted.append((element, day, start, end))
+            day += timedelta(days=1)
+        saved, holes = settle(conn, i, wanted, True)
+        print(f"{station}  {saved} observed values worked out again, {holes} not settled")
+    return 1 if failures else 0
 
 
 # ----------------------------------------------------------------- collect
@@ -570,27 +691,28 @@ def collect(conn, args):
             continue
         print(f"{station}  {info['name']}")
         for source in sources:
+            run_time = now.isoformat()
             try:
                 if source == "wu":
-                    issued, rows = fetch_wu(info, args.wu_days, key)
+                    text = fetch_wu(info, args.wu_days, key)
                 elif source == "nws":
-                    issued, rows = fetch_nws(info)
-                    age = (now - parse_time(issued)).total_seconds() / 3600
-                    if age > 18:
-                        print(f"  warning: the NWS forecast is {age:.0f} h old")
+                    text = get(info["forecast_url"]).text
                 else:
-                    issued, rows = parse_nbm(*bulletins, info)
+                    text = nbm_blocks(*bulletins, info)
+                save_raw(conn, source, station, run_time, text)
+                issued, rows = save_forecast(conn, source, info, run_time, text)
             except FetchError as e:
                 failures.append(f"{station} {source}: {e}")
                 continue
-            except (KeyError, IndexError, TypeError, ValueError) as e:
-                failures.append(f"{station} {source}: unexpected answer ({type(e).__name__}: {e})")
-                continue
-            with conn:
-                conn.executemany(
-                    "INSERT OR REPLACE INTO forecast_issued VALUES (?,?,?,?,?,?,?,?)",
-                    [(source, station, now.isoformat(), e, d.isoformat(), t, p, issued) for e, d, t, p in rows])
-            print(f"  {source:<4}{len(rows):3d} periods, to {max(r[1] for r in rows)}")
+            if source == "nws":
+                age = (now - parse_time(issued)).total_seconds() / 3600
+                if age > 18:
+                    print(f"  warning: the NWS forecast is {age:.0f} h old")
+                try:                                    # not scored: kept for later
+                    save_raw(conn, "nws_grid", station, run_time, get(info["forecast_url"].rsplit("/", 1)[0]).text)
+                except FetchError as e:
+                    failures.append(f"{station} nws_grid: {e}")
+            print(f"  {source:<4}{len(rows):3d} periods, to {max(r[4] for r in rows)}")
         try:
             saved, holes = update_truth(conn, info, now, args.redo_obs)
             print(f"  obs {saved:3d} new observed values" + (f", {holes} not settled yet (gaps in the observations)" if holes else ""))
@@ -929,6 +1051,9 @@ def status(conn, args):
     for r in conn.execute("""SELECT station, COUNT(*) n, MIN(valid_date) a, MAX(valid_date) b
                              FROM forecast_truth GROUP BY 1 ORDER BY 1"""):
         print(f"{r['station']}  obs  {r['n']:5d} values, {r['a']} to {r['b']}")
+    n, size = conn.execute("SELECT COUNT(*), TOTAL(LENGTH(body)) FROM forecast_raw").fetchone()
+    reports = conn.execute("SELECT COUNT(*) FROM forecast_obs").fetchone()[0]
+    print(f"Originals: {n} answers, {size / 1e6:.1f} MB; {reports} station reports")
     return 0
 
 
@@ -964,9 +1089,10 @@ def main():
     pl.add_argument("--out", help="output file (default: forecast_STATION.png)")
     pl.add_argument("--google", action="store_true", help="add Google's forecast, fetched now and not saved")
     st = sub.add_parser("status", help="what has been saved")
+    rb = sub.add_parser("rebuild", help="work out forecasts and observed values again from the saved originals")
     for p in (c, s, sb):
         p.add_argument("--sources", default=",".join(SOURCES), help="default: wu,nws,nbm")
-    for p in (c, s, sb, pl, st):
+    for p in (c, s, sb, pl, st, rb):
         p.add_argument("--db", default=DB_PATH, help="SQLite database (default: WEATHER_DB_PATH)")
     args = ap.parse_args()
     unknown = set(split(getattr(args, "sources", ""))) - set(SOURCES)
@@ -975,7 +1101,7 @@ def main():
     conn = connect(args.db)
     try:
         return {"collect": collect, "score": score, "stability": stability, "plot": plot,
-                "status": status}[args.command](conn, args)
+                "status": status, "rebuild": rebuild}[args.command](conn, args)
     finally:
         conn.close()
 
