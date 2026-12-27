@@ -124,9 +124,10 @@ Crontab, in Central time. Before 6 AM and before 6 PM standard time, so that the
 python mrms_map.py --from 2026-07-01 --to 2026-08-31 --range 0 5                  # both days included; Springfield's area
 python mrms_map.py --from 2026-07-01 --to 2026-08-31 --show departure             # or percent (of average)
 python mrms_map.py --from 2026-07-01 --station KJLN,KSGF                          # through yesterday, with airport totals
+python mrms_map.py --from 2026-07-01 --station KJLN --gauge --daily --no-map      # your own gauge beside them, day by day
 python mrms_map.py --from 2026-07-01 --state MO                                   # or --county MOC097, --wfo TSA
 ```
-Needs only `requests`. Drawn by [IEM's Autoplot 84](https://mesonet.agron.iastate.edu/plotting/auto/?q=84) from MRMS (since 2001), PRISM or Stage IV (`--source`). The airport totals are for a grid cell of about 8 miles, coarser than the map.
+Needs only `requests`. Drawn by [IEM's Autoplot 84](https://mesonet.agron.iastate.edu/plotting/auto/?q=84) from MRMS (since 2001), PRISM or Stage IV (`--source`). The airport totals are for a grid cell of about 8 miles, coarser than the map. `--gauge` reads your Ambient station's daily rain from the database (`WEATHER_DB_PATH`, `AMBIENT_STATION_ID`) and compares only the days it covers; the gauge is at home and the others at the airport, so single storms can differ a lot.
 
 ### Advanced Usage
 ```bash
