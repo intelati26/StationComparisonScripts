@@ -10,9 +10,9 @@ lows, chance of precipitation) as issued, and score them against airport ASOS ob
   python forecast_verify.py score --by-station --csv pairs.csv
   python forecast_verify.py status
   python forecast_verify.py rebuild                           # rework everything from the saved originals
-  python forecast_verify.py plot --station KJLN               # forecast_KJLN.png
+  python forecast_verify.py plot --station KJLN               # 2026-12-27_1630_forecast_KJLN.png
   python forecast_verify.py score --png scores.png
-  python forecast_verify.py board --station KJLN              # board_KJLN.png: misses so far, latest changes
+  python forecast_verify.py board --station KJLN              # 2026-12-27_1630_board_KJLN.png: misses so far, latest changes
   python forecast_verify.py stability --station KJLN --png stability.png
 
 Sources
@@ -1131,13 +1131,14 @@ def plot(conn, args):
     from forecast_plot import forecast_png
     stations, failed = split(args.station, str.upper), 0
     if args.out and len(stations) > 1:
-        sys.exit("--out takes one station; without it each gets forecast_STATION.png")
+        sys.exit("--out takes one station; without it each gets DATE_TIME_forecast_STATION.png")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M")       # this computer's clock
     key = os.environ.get("GOOGLE_WEATHER_API_KEY")
     if args.google and not key:
         sys.exit("--google needs GOOGLE_WEATHER_API_KEY in the environment or .env")
     for station in stations:
         info = conn.execute("SELECT * FROM forecast_station WHERE station=?", (station,)).fetchone()
-        out, extra = args.out or f"forecast_{station}.png", {}
+        out, extra = args.out or f"{stamp}_forecast_{station}.png", {}
         if args.google and info:
             try:
                 extra["google"] = fetch_google(info, key)
@@ -1216,7 +1217,8 @@ def board(conn, args):
     from forecast_plot import board_png
     stations, failed = split(args.station, str.upper), 0
     if args.out and len(stations) > 1:
-        sys.exit("--out takes one station; without it each gets board_STATION.png")
+        sys.exit("--out takes one station; without it each gets DATE_TIME_board_STATION.png")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
     now = datetime.now(UTC).replace(microsecond=0)
     for station in stations:
         info = conn.execute("SELECT * FROM forecast_station WHERE station=?", (station,)).fetchone()
@@ -1230,7 +1232,7 @@ def board(conn, args):
                 fetch_obs(conn, info, now - timedelta(hours=14), now)
             except FetchError as e:
                 print(f"{station}: drawn without the newest observations ({e})", file=sys.stderr)
-        out = args.out or f"board_{station}.png"
+        out = args.out or f"{stamp}_board_{station}.png"
         board_png(conn, info, now, args.ahead, out)
         print(f"Board: {out}")
     return failed
@@ -1278,14 +1280,14 @@ def main():
     sb.add_argument("--png", help="also draw how the latest dates' forecasts moved (the first station)")
     pl = sub.add_parser("plot", help="draw the latest saved forecasts to a PNG")
     pl.add_argument("--station", required=True, help="station(s), comma-separated")
-    pl.add_argument("--out", help="output file (default: forecast_STATION.png)")
+    pl.add_argument("--out", help="output file (default: DATE_TIME_forecast_STATION.png)")
     pl.add_argument("--google", action="store_true", help="add Google's forecast, fetched now and not saved")
     bd = sub.add_parser("board", help="draw the latest misses and the latest forecast changes to a PNG")
     bd.add_argument("--station", required=True, help="station(s), comma-separated")
     bd.add_argument("--ahead", type=int, help="judge the forecasts made this many days ahead (default: the "
                     "final ones, the last before the day or night began)")
     bd.add_argument("--offline", action="store_true", help="do not fetch the newest observations")
-    bd.add_argument("--out", help="output file (default: board_STATION.png)")
+    bd.add_argument("--out", help="output file (default: DATE_TIME_board_STATION.png)")
     st = sub.add_parser("status", help="what has been saved")
     rb = sub.add_parser("rebuild", help="work out forecasts and observed values again from the saved originals")
     for p in (c, s, sb):
