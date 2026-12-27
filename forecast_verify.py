@@ -175,7 +175,9 @@ def get(url, params=None, missing_ok=False, timeout=60, headers=None):
         why = f"HTTP {r.status_code}"
         if r.status_code != 429 and r.status_code < 500:
             m = re.search(r'"message"\s*:\s*"([^"]*)"', r.text)
-            raise FetchError(f"{host}: {why}" + (f" ({m.group(1)})" if m else ""))
+            code = re.search(r'"reason"\s*:\s*"([A-Z_]+)"', r.text)       # Google's, such as BILLING_DISABLED
+            detail = "; ".join(x.group(1) for x in (m, code) if x)
+            raise FetchError(f"{host}: {why}" + (f" ({detail})" if detail else ""))
     raise FetchError(f"{host}: {why} after 4 tries")
 
 
