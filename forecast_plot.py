@@ -19,6 +19,7 @@ import forecast_verify as fv
 
 # A source keeps its colour and marker in every plot, whichever sources are shown.
 STYLE = {"wu": ("Wunderground", "#257de0", "o"), "nws": ("NWS point", "#f47230", "s"),
+         "ow": ("OpenWeather", "#7a5cc7", "P"),
          "nbm": ("NBM (guidance)", "#00b894", "^"), "google": ("Google", "#b0127b", "D")}
 INK, SOFT, GRID = "#191919", "#666666", "#e6e6e6"
 HALO = [pe.withStroke(linewidth=3, foreground="white")]     # keeps a number readable on a line
@@ -66,7 +67,7 @@ def forecast_png(conn, info, out, extra=None, past_days=5):
                     label="1991-2020 normal" if element == "max" else None)
         above = element == "max"
         labels = {}                                     # one number a period: observed, else NWS, else the next source
-        for s in [s for s in ("nws", "nbm", "wu", "google") if s in fc]:
+        for s in [s for s in ("nws", "nbm", "wu", "ow", "google") if s in fc]:
             for (e, d), (t, _) in fc[s].items():
                 if e == element and (e, d) not in truth:
                     labels.setdefault(d, []).append(t)
@@ -138,7 +139,8 @@ def score_png(cases, sources, title, out):
         for lead in sorted(k[1] for k in cases if k[0] == element):
             group = cases[element, lead]
             here = [s for s in present if any(s in c for c in group.values())]
-            common = [c for c in group.values() if all(s in c for s in here)]
+            blocks = fv.shared(group, here)             # OpenWeather only where it has the others' cases
+            here, common = (blocks[0][0], list(blocks[0][1].values())) if blocks else ([], [])
             px = lead + night + (0.5 if lead == fv.EXTENDED else 0)
             ticks[px] = fv.tier(lead) if lead == fv.EXTENDED else f"{lead + night:g}"
             for s in here if common else []:
@@ -242,13 +244,14 @@ def board_png(conn, info, now, ahead, out, past_days=4, next_days=6):
     today = now.astimezone(ZoneInfo(info["tz"])).date()
     days = [today + timedelta(days=i) for i in range(-past_days, next_days + 1)]
     normals = {r["mmdd"]: r for r in conn.execute("SELECT * FROM forecast_normals WHERE station=?", (info["station"],))}
-    sources = ["wu", "nws", "nbm"]
+    sources = [s for s in fv.SOURCES if s != "ow" or any(k[0] == s for k in cells)]
+    step = len(sources) + 2.0
     heat, water = ("#7fb2ee", "#f3a08c"), ("#d9b98a", "#7fd0c0")      # cooler/warmer, drier/wetter
     blocks = (("High, F", ("max",), heat, 8), ("Overnight low, F", ("min",), heat, 8),
               ("Rain by day, %", ("wet_day",), water, 60), ("Rain by night, %", ("wet_night",), water, 60))
     left, mean_past, mean_next = 2.5, 2.5, 2.5 + 1.25 + len(days)       # columns: labels, mean miss, days, mean change
     col = {d: left + 1.25 + i for i, d in enumerate(days)}
-    height = 1.3 + len(blocks) * 5.0
+    height = 1.3 + len(blocks) * step
     fig = plt.figure(figsize=(14, 0.42 * height + 1.0))
     ax = fig.add_axes((0.01, 0.01, 0.98, 0.98))
     ax.set_xlim(0, mean_next + 1.3)
@@ -328,7 +331,7 @@ def board_png(conn, info, now, ahead, out, past_days=4, next_days=6):
                 text(mean_past + 0.6, y + i, f"{np.mean(misses):.1f}", fontsize=10.5)
             if changes:
                 text(mean_next + 0.6, y + i, f"{np.mean(changes):+.1f}", fontsize=10.5)
-        y += 5.0
+        y += step
     text(0.05, height - 0.55, "Red: too warm, or raised.  Blue: too cold, or lowered.  Teal: too wet, or raised.  Tan: too dry, "
          "or lowered.  Outlined: happening now.  ?: not known (yet).  ( ) = 1991-2020 normal.", ha="left", fontsize=9, color=SOFT)
     fig.savefig(out, dpi=140, facecolor="white")

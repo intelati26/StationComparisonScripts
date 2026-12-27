@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-forecast_verify.py -- save Wunderground, NWS point and NBM forecasts (highs,
+forecast_verify.py -- save Wunderground, NWS point, OpenWeather and NBM forecasts (highs,
 lows, chance of precipitation) as issued, and score them against airport ASOS observations.
 
   python forecast_verify.py collect --station KJLN            # run twice a day
@@ -22,6 +22,13 @@ Sources
   nbm   the National Blend of Models, NBE + NBX text bulletins for the station,
         from NOAA's AWS bucket (to about day 10). Automated guidance, NOT an
         official NWS forecast: a benchmark, and the extension past day 7.
+  ow    OpenWeather One Call 4.0, only with OPENWEATHER_API_KEY. Contains data from
+        OpenWeather (openweathermap.org), ODbL. Highs to about day 9: its high is
+        the calendar day's. Its low is too, which is not an overnight low, and
+        its daily chance of rain is for 24 hours; so lows and rain are worked out
+        from its hourly forecast, which covers 48 hours: the next night or two.
+        The chance for 12 hours is the highest hourly one. Rounded to whole
+        degrees, as the others are. 4 calls a station and run.
 
   google  only drawn, by plot --google (GOOGLE_WEATHER_API_KEY), never saved: the
         Maps Platform terms let daily forecasts be kept for 24 hours only.
@@ -36,7 +43,7 @@ How the comparison is kept fair
     at the ASOS's own coordinates, and share that run's time.
   - A forecast counts only if it was fetched before its window opened.
   - A "low" is the OVERNIGHT low, filed under the evening's date, which is what
-    all three sources forecast. It is not the calendar-day minimum (that one is
+    the sources forecast. It is not the calendar-day minimum (that one is
     often set at 12:44 AM by the night before).
   - Truth: max over 7 AM-7 PM and min over 7 PM-8 AM local STANDARD time (the
     NWS MaxT/MinT windows), from the METARs' tenths-of-a-degree groups and
@@ -52,6 +59,8 @@ How the comparison is kept fair
   - Days 8-10 are pooled into one extended tier: one day alone is too noisy.
   - Homogeneous samples: at each lead the table uses only the cases every
     source has, and each head-to-head only the cases both of its sources have.
+    Where OpenWeather lacks more than a tenth of the others' cases, the others
+    are tabled on all of theirs first, and then everyone on the cases it has.
   - Skill is against the 1991-2020 daily normals; persistence is shown too.
   - Confidence intervals on the difference in MAE come from a circular block
     bootstrap over valid DATES, so neighbouring days, the two runs a day and
@@ -85,6 +94,7 @@ import time
 import zlib
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -102,10 +112,11 @@ DB_PATH = _DB if os.path.isabs(_DB) else os.path.join(
 NWS = "https://api.weather.gov"
 WU = "https://api.weather.com/v3/wx/forecast/daily/{}day"
 GOOGLE = "https://weather.googleapis.com/v1/forecast/days:lookup"
+OW = "https://api.openweathermap.org/data/4.0/onecall/timeline/"
 NBM = "https://noaa-nbm-grib2-pds.s3.amazonaws.com"
 NORMALS = "https://noaa-normals-pds.s3.amazonaws.com/normals-daily/1991-2020/access"
 GHCN = "https://noaa-ghcn-pds.s3.amazonaws.com/ghcnd-stations.txt"
-SOURCES = ("wu", "nws", "nbm")
+SOURCES = ("wu", "nws", "ow", "nbm")
 MAX_UNSEEN_HOURS = 2     # hours of a truth window allowed without an observation
 EXTENDED = 8             # leads from this day on are pooled
 MIN_DATES = 30           # dates needed before a difference is given a verdict
@@ -137,7 +148,7 @@ CREATE TABLE IF NOT EXISTS forecast_normals (
     station TEXT NOT NULL, mmdd TEXT NOT NULL, tmax REAL, tmin REAL,
     PRIMARY KEY (station, mmdd));
 CREATE TABLE IF NOT EXISTS forecast_raw (
-    source TEXT NOT NULL,            -- wu, nws, nws_grid, nbm; cli = NWS climate reports
+    source TEXT NOT NULL,            -- wu, nws, nws_grid, ow, nbm; cli = NWS climate reports
     station TEXT NOT NULL,
     run_time TEXT NOT NULL,          -- as in forecast_issued; for cli, the report's id
     body BLOB NOT NULL,              -- the answer as received, zlib-compressed (raw_text())
@@ -311,6 +322,47 @@ def fetch_wu(info, days, key):
     return r.text
 
 
+def fetch_ow(info, key):
+    """(answer, what went wrong with its hourly part or None). The answer's links to
+    the next page hold the key, so they are never kept."""
+    ask = {"lat": f"{info['latitude']:.4f}", "lon": f"{info['longitude']:.4f}", "units": "imperial", "appid": key}
+    daily = get(OW + "1day", ask).json()
+    out, problem, start = {"daily": daily["data"], "hourly": []}, None, {}
+    try:
+        for _ in range(3):                              # 20 hours a page, 48 in all
+            j = get(OW + "1h", {**ask, **start}).json()
+            out["hourly"] += j["data"]
+            after = parse_qs(urlsplit(j.get("next") or "").query).get("start")
+            if not after:
+                break
+            start = {"start": after[0]}
+    except FetchError as e:
+        problem = f"no lows or rain chances, hourly forecast: {e}"
+    text = json.dumps(out)
+    if key in text:
+        raise FetchError("api.openweathermap.org: the key is in the answer; not saved")
+    return text, problem
+
+
+def parse_ow(text, info):
+    j, tz, out = json.loads(text), ZoneInfo(info["tz"]), {}
+    whole = lambda t: math.floor(t + 0.5)
+    for x in j["daily"]:
+        out["max", datetime.fromtimestamp(x["dt"], tz).date()] = [whole(x["temp"]["max"]), None]
+    hours = {datetime.fromtimestamp(x["dt"], UTC): x for x in j["hourly"]}
+    for day in sorted({t.astimezone(tz).date() for t in hours}):
+        start, end = window(info["tz"], "min", day)
+        night = [start + timedelta(hours=h) for h in range(int((end - start).total_seconds() // 3600) + 1)]
+        if all(t in hours for t in night):
+            out["min", day] = [whole(min(hours[t]["temp"] for t in night)), None]
+        for element, period in WET.items():
+            start = window(info["tz"], period, day)[0]
+            part = [start + timedelta(hours=h) for h in range(12)]
+            if (element, day) in out and all(t in hours for t in part):
+                out[element, day][1] = round(100 * max(hours[t]["pop"] for t in part))
+    return None, [(e, d, t, p) for (e, d), (t, p) in out.items()]
+
+
 def parse_google(j):
     """Highs and lows are of Google's day, 7 AM to 7 AM local, not of the day and night parts."""
     out = []
@@ -395,7 +447,7 @@ def parse_nbm(text, info):
     return run.isoformat(), [(e, d, t, p) for (e, d), (t, p) in out.items()]
 
 
-PARSERS = {"wu": parse_wu, "nws": parse_nws, "nbm": parse_nbm}
+PARSERS = {"wu": parse_wu, "nws": parse_nws, "ow": parse_ow, "nbm": parse_nbm}
 
 
 def save_forecast(conn, source, info, run_time, text):
@@ -703,6 +755,11 @@ def collect(conn, args):
     if "wu" in sources and not key:
         failures.append("wu: WUNDERGROUND_API_KEY is not in the environment or .env")
         sources.remove("wu")
+    ow_key = os.environ.get("OPENWEATHER_API_KEY")
+    if "ow" in sources and not ow_key:
+        if sources != list(SOURCES):                    # optional, unless asked for by name
+            failures.append("ow: OPENWEATHER_API_KEY is not in the environment or .env")
+        sources.remove("ow")
     if "nbm" in sources:
         try:
             bulletins = fetch_nbm_bulletins(now)
@@ -724,12 +781,19 @@ def collect(conn, args):
                     text = fetch_wu(info, args.wu_days, key)
                 elif source == "nws":
                     text = get(info["forecast_url"]).text
+                elif source == "ow":
+                    text, problem = fetch_ow(info, ow_key)
+                    if problem:
+                        failures.append(f"{station} ow: {problem}")
                 else:
                     text = nbm_blocks(*bulletins, info)
                 save_raw(conn, source, station, run_time, text)
                 issued, rows = save_forecast(conn, source, info, run_time, text)
             except FetchError as e:
                 failures.append(f"{station} {source}: {e}")
+                continue
+            except (KeyError, TypeError, ValueError) as e:
+                failures.append(f"{station} {source}: unexpected answer ({type(e).__name__})")
                 continue
             if source == "nws":
                 age = (now - parse_time(issued)).total_seconds() / 3600
@@ -797,6 +861,18 @@ def load_cases(conn, stations, sources, issue):
             add(r, r["element"], r["temp_f"])
             add(r, WET[r["element"]], None if r["pop"] is None else r["pop"] / 100)
     return cases
+
+
+def shared(group, here):
+    """[(sources, the cases they all have)]. OpenWeather's lows and rain reach only 48
+    hours: where that would cost the others over a tenth of their cases, they come
+    first without it."""
+    common = lambda who: {k: c for k, c in group.items() if all(s in c for s in who)}
+    core = [s for s in here if s != "ow"]
+    full, base = common(here), common(core) if core else {}
+    if "ow" in here and len(full) < 0.9 * len(base):
+        return [(core, base)] + ([(here, full)] if full else [])
+    return [(here, full)] if full else []
 
 
 def block_bootstrap(diffs_by_date, lead, rng):
@@ -892,15 +968,15 @@ def report(cases, sources, title):
         for lead in leads:
             group = cases[element, lead]
             here = [s for s in sources if any(s in c for c in group.values())]
-            common = {k: c for k, c in group.items() if all(s in c for s in here)}
-            if common:
+            blocks = shared(group, here)
+            for who, common in blocks:
                 left = f"{label(lead):>5} {len({k[2] for k in common}):5d} {len(common):5d}  "
-                for line in lines(list(common.values()), here):
+                for line in lines(list(common.values()), who):
                     print(left + line)
                     left = " " * len(left)
                 if len(group) > len(common):
                     print(f"{left}({len(group) - len(common)} cases left out: not every source had them)")
-            else:
+            if not blocks:
                 print(f"{label(lead):>5}  no case that {', '.join(here)} all have")
             for i, a in enumerate(here):
                 for b in here[i + 1:]:
@@ -1003,8 +1079,13 @@ def stability(conn, args):
     present = [s for s in sources if any(s in v for h in histories.values() for v in h.values())]
     truth = {(r["station"], r["element"], r["valid_date"]): r["value"]
              for r in conn.execute("SELECT * FROM forecast_truth")}
-    # Wunderground stops at day 5: the others get a table of their full reach too
-    groups = [present] + ([[s for s in present if s != "wu"]] if "wu" in present and len(present) > 1 else [])
+    # Wunderground stops at day 5, and OpenWeather's lows and rain at 48 hours: the
+    # others get a table of their full reach too
+    core = [s for s in present if s != "ow"]
+    groups = []
+    for g in (core, [s for s in core if s != "wu"], present):
+        if g and g not in groups:
+            groups.append(g)
     rng, printed = np.random.default_rng(0), False
     for group in groups:
         for name, periods, unit in (("HIGHS", ("max",), "F"), ("OVERNIGHT LOWS", ("min",), "F"),
@@ -1194,7 +1275,7 @@ def main():
     st = sub.add_parser("status", help="what has been saved")
     rb = sub.add_parser("rebuild", help="work out forecasts and observed values again from the saved originals")
     for p in (c, s, sb):
-        p.add_argument("--sources", default=",".join(SOURCES), help="default: wu,nws,nbm")
+        p.add_argument("--sources", default=",".join(SOURCES), help="default: wu,nws,ow,nbm (ow only if it has a key)")
     for p in (c, s, sb, pl, bd, st, rb):
         p.add_argument("--db", default=DB_PATH, help="SQLite database (default: WEATHER_DB_PATH)")
     args = ap.parse_args()

@@ -20,7 +20,7 @@ Set of scripts to compare a personal weather station to observations/other stati
 - `hyperlocal/coldpool.py` — Valley cold-air-pool low-temperature prediction, fitted to the database (see `hyperlocal/README.md`)
 
 ### Forecast Verification
-- `forecast_verify.py` — Archives Wunderground (The Weather Company), NWS point and NBM forecasts as issued and scores them against airport ASOS observations (see "Forecast comparison" below)
+- `forecast_verify.py` — Archives Wunderground (The Weather Company), NWS point, OpenWeather and NBM forecasts as issued and scores them against airport ASOS observations (see "Forecast comparison" below)
 
 ### Shared Library
 - `weather_common.py` — Common utilities for database operations, data fetching, and parsing
@@ -111,6 +111,7 @@ Crontab, in Central time. Before 6 AM and before 6 PM standard time, so that the
 - PNGs (`forecast_plot.py`, needs `matplotlib`): `plot --station KJLN` draws the latest saved forecasts after the last few observed days; `score --png scores.png` draws the scores. `plot --google` adds Google's forecast (`GOOGLE_WEATHER_API_KEY`), fetched on the spot and not saved, because its terms allow daily forecasts to be kept for 24 hours only.
 - Reach: Wunderground 5 days (`--wu-days 7` or `10` if the key allows it), NWS 7 to 7.5 days, NBM about 10. The NBM is automated guidance, not an official NWS forecast. Days 8-10 are pooled.
 - One Wunderground call per station and run.
+- OpenWeather (optional): with `OPENWEATHER_API_KEY` set, `collect` also saves OpenWeather's forecast (data from [OpenWeather](https://openweathermap.org/), ODbL). It needs their One Call subscription, which asks for a card: the first 1,000 calls a day are free, but the default cap is 2,000, so set it to 1,000. Four calls per station and run. Highs reach about 9 days ahead; overnight lows and rain only the next night or two, because its daily low is midnight to midnight and only its 48 hourly values fit the overnight window.
 - Forecasts cannot be backfilled: a missed run is lost. Observations can, for about 6 days.
 - No verdict before 30 dates. More cities steady the averages, but the same day in nearby cities is not independent evidence, so far-apart ones add more. The interval counts dates, not cases.
 - Stations: ASOS sites in the contiguous US. Those with an NWS climate report (KJLN and most larger airports) lose the fewest observations.
