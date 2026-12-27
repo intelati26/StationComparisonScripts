@@ -1,5 +1,6 @@
 """Point-value downloads from web APIs, tried inside a tier before its GRIB download (weather_common.try_model_extraction).
 
+  urma, rtma          NOAA's own AWS file, a few KB of it: just the squares around the point (no key, no GDAL, no eccodes), back to 2019, index or not
   urma, rtma          dynamical.org point API (no key, no account): only the hours asked for, one request per stretch, cached for the run
   urma, rtma          GribStream (needs GRIBSTREAM_TOKEN)      4 variables x 1 hour = 4 credits (free plan: 1200 a day)
   hrrr_fNN, rrfs_fNN  Open-Meteo (no key; its newest run for that hour, not a given forecast lead)
@@ -15,7 +16,7 @@ Environment:
   GRIBSTREAM_TOKEN        token for GribStream; without it URMA/RTMA go straight to GRIB
   GRIBSTREAM_DAILY_CREDITS  credits to spend per UTC day (default 1200, the free plan); counted in .gribstream_credits.json, so separate runs add up.
                           URMA costs 4 credits an hour, so the free plan covers 300 hours a day; past that the AWS file is read instead
-  WEATHER_API_DOWNLOADS   "off" to disable all API downloads, or a list: "dynamical", "gribstream", "openmeteo", "gribfast" (default: all four)
+  WEATHER_API_DOWNLOADS   "off" to disable all API downloads, or a list: "noaa", "dynamical", "gribstream", "openmeteo", "gribfast" (default: all five)
   DYNAMICAL_MIN_GAP       seconds between dynamical.org requests (default 1.5; its edge limit is 30 per 10 s, shared by all its point routes)
   DYNAMICAL_HOME          "off" keeps the home station (WEATHER_LAT/WEATHER_LON, within about 2 km) off dynamical.org; otherwise it is read like any point, by grid
                           cell index (a 2.5 km location, no coordinates in the request)
@@ -23,7 +24,7 @@ Environment:
 
 GribStream and Open-Meteo are sent the station's latitude and longitude with every call, except for the home station (WEATHER_LAT/WEATHER_LON), which only the local AWS read gets.
 """
-import csv, io, json, math, os, time, urllib.error, urllib.parse, urllib.request
+import csv, io, json, math, os, struct, threading, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
 _dead = set()      # services switched off for this run
@@ -31,7 +32,7 @@ _om_cache = {}     # (model, yyyy-mm-dd, lat, lon) -> {hour: tuple}
 
 
 def _enabled(service):
-    spec = os.environ.get("WEATHER_API_DOWNLOADS", "dynamical,gribstream,openmeteo,gribfast").strip().lower()
+    spec = os.environ.get("WEATHER_API_DOWNLOADS", "noaa,dynamical,gribstream,openmeteo,gribfast").strip().lower()
     if spec in ("off", "none", "0", "false", ""):
         return False
     return service in spec and service not in _dead
@@ -43,6 +44,151 @@ def _fail(service, why):
 
 
 _CREDITS_PER_HOUR = 4          # one credit per variable-hour, four variables
+
+
+# ---- NOAA's own files, only the bytes needed (the same method as BarnWX's Noaa.kt) ----
+# An hour's file is about 85 MB of maps, 2345 x 1597 squares each, packed at a fixed number of bits a square and not compressed, so the place of any square
+# can be worked out. For each of the four maps the 184 byte header is read, then part of one row: always the same 256 squares (about 400 miles) around the
+# point, so the request does not tell which one is wanted. 3 to 5 KB an hour, against 24 MB for the four whole maps.
+_NOAA_GRID = (-3271147.2882942613, 3789568.4852873166, (2681916.543705739 + 3271147.2882942613) / 2344, 2345, 1597)
+_NOAA_WIDE = 256
+_NOAA_WANT = {(0, 0, 103, 2): "TMP", (2, 2, 103, 10): "UGRD", (2, 3, 103, 10): "VGRD", (6, 1, 200, 0): "TCDC"}      # category, number, level type, level
+_noaa_local = threading.local()      # one kept connection a thread
+_noaa_misses = [0]                   # failures in a row
+
+
+def _noaa_bytes(url, start, n):
+    """n bytes from start (fewer at the end of the file), b"" past its end, None when there is no such file."""
+    import requests
+    if not hasattr(_noaa_local, "session"):
+        _noaa_local.session = requests.Session()
+    for attempt in (1, 2):
+        try:
+            with _noaa_local.session.get(url, headers={"Range": f"bytes={start}-{start + n - 1}"}, timeout=(15, 30), stream=True) as r:
+                if r.status_code == 206:
+                    return r.content
+                if r.status_code == 416:
+                    return b""
+                if r.status_code == 404:
+                    return None
+                raise OSError(f"HTTP {r.status_code}")          # 200 would be the whole file: it is not read
+        except (OSError, requests.RequestException):
+            if attempt == 2:
+                raise
+            time.sleep(1.5)
+
+
+def _noaa_header(b, at, hour):
+    """The map beginning at byte `at` of a file: what it shows, its length, and where and how its numbers are packed. Anything unexpected raises ValueError."""
+    if len(b) < 184 or b[:4] != b"GRIB":
+        raise ValueError("no map where one was expected")
+    m = {"what": None, "length": struct.unpack(">Q", b[8:16])[0]}
+    signed = lambda i: (-1 if b[i] & 128 else 1) * (((b[i] & 127) << 8) | b[i + 1])
+    p = 16
+    while p + 5 <= len(b):
+        n, section = struct.unpack(">IB", b[p:p + 5])
+        if section == 7:
+            if n != 5 + (_NOAA_GRID[3] * _NOAA_GRID[4] * m["bits"] + 7) // 8:
+                raise ValueError("a map of another size")
+            m["data"] = at + p + 5
+            return m
+        if n < 5 or p + n > len(b):
+            break
+        if section == 1 and struct.unpack(">HBBB", b[p + 12:p + 17]) != (hour.year, hour.month, hour.day, hour.hour):
+            raise ValueError("another hour's map")
+        if section == 3 and (b[p + 13] != 30 or struct.unpack(">II", b[p + 30:p + 38]) != _NOAA_GRID[3:] or b[p + 64] != 64):
+            raise ValueError("another grid")
+        if section == 4:
+            m["what"] = _NOAA_WANT.get((b[p + 9], b[p + 10], b[p + 22], struct.unpack(">I", b[p + 24:p + 28])[0]))
+            if not m["what"]:                            # not wanted, only stepped over: some hold a long list of blank squares next
+                return m
+        if section == 5:
+            if b[p + 9:p + 11] != b"\0\0":
+                raise ValueError("another packing")
+            m.update(ref=struct.unpack(">f", b[p + 11:p + 15])[0], two=2.0 ** signed(p + 15), ten=10.0 ** -signed(p + 17), bits=b[p + 19])
+        if section == 6 and b[p + 5] != 255:
+            raise ValueError("a map with holes")
+        p += n
+    raise ValueError("a header that does not end")
+
+
+def _noaa_value(url, m, cell):
+    """The value in one square."""
+    y, x = cell; nx, ny = _NOAA_GRID[3:]; west = x // _NOAA_WIDE * _NOAA_WIDE; wide = min(_NOAA_WIDE, nx - west)
+    if not m["bits"]:                                    # the same value everywhere
+        return m["ref"] * m["ten"]
+    first = ((ny - 1 - y) * nx + west) * m["bits"]       # rows go from the south, each from the west
+    n = (first % 8 + wide * m["bits"] + 7) // 8
+    b = _noaa_bytes(url, m["data"] + first // 8, n)
+    if b is None or len(b) != n:
+        raise ValueError("a part of the map is missing")
+    after = n * 8 - (first % 8 + (x - west + 1) * m["bits"])
+    return (m["ref"] + ((int.from_bytes(b, "big") >> after) & ((1 << m["bits"]) - 1)) * m["two"]) * m["ten"]
+
+
+def noaa_points(model_key, target_time, points):
+    """URMA/RTMA at one hour for points [(lat, lon), ...] -> [(temp_f, None, cloud, wind_mph, None) or None outside the grid, ...], or None when the hour
+    cannot be read this way. The maps are found with the file's index, or by going from map to map where there is none (most URMA before 2025)."""
+    if model_key not in ("urma", "rtma") or not _enabled("noaa"):
+        return None
+    cells = [_cell(lat, lon, *_NOAA_GRID) for lat, lon in points]
+    if not any(cells):
+        return None
+    t0 = target_time.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    url = f"https://noaa-{model_key}-pds.s3.amazonaws.com/{model_key}2p5.{t0:%Y%m%d}/{model_key}2p5.t{t0:%H}z.2dvaranl_ndfd.grb2_wexp"
+    try:
+        index = _noaa_bytes(url + ".idx", 0, 20000); maps = {}
+        if index:
+            rows = [l.split(":") for l in index.decode(errors="replace").splitlines()]
+            for at in [int(r[1]) for r in rows if len(r) > 4 and (r[3], r[4]) in _GRIB_WANT]:
+                m = _noaa_header(_noaa_bytes(url, at, 200) or b"", at, t0); maps[m["what"]] = m
+        else:
+            at = 0
+            for _ in range(20):
+                b = _noaa_bytes(url, at, 200)
+                if b is None:
+                    return None                          # that hour is not published (yet)
+                if not b:
+                    break
+                m = _noaa_header(b, at, t0); at += m["length"]
+                if m["what"]:
+                    maps[m["what"]] = m
+                if len(maps) == len(_NOAA_WANT):
+                    break
+        if not set(_NOAA_WANT.values()) <= set(maps):
+            raise ValueError("not every map is there")
+        got = {}; names = list(_NOAA_WANT.values()); todo = [(c, k) for c in {c for c in cells if c} for k in names]
+        one = lambda i: _noaa_value(url, maps[i[1]], i[0])
+        if len(todo) > len(names):                       # several stations: eight requests at a time
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(8) as ex:
+                values = dict(zip(todo, ex.map(one, todo)))
+        else:
+            values = {i: one(i) for i in todo}
+        for c in {c for c, _ in todo}:
+            v = {k: values[c, k] for k in names}
+            if not (183 < v["TMP"] < 343 and -1 <= v["TCDC"] <= 101 and abs(v["UGRD"]) < 120 and abs(v["VGRD"]) < 120):
+                raise ValueError("impossible values")
+            got[c] = ((v["TMP"] - 273.15) * 9 / 5 + 32, None, v["TCDC"], math.hypot(v["UGRD"], v["VGRD"]) * 2.23694, None)
+    except ImportError:
+        _fail("noaa", "the requests package is not installed")
+        return None
+    except Exception as e:                               # this hour goes to the next source; three in a row and the rest of the run does
+        _noaa_misses[0] += 1
+        print(f"    {model_key}: NOAA's file could not be read in part ({e})")
+        if _noaa_misses[0] >= 3:
+            _fail("noaa", "three hours in a row failed")
+        return None
+    _noaa_misses[0] = 0
+    return [got.get(c) for c in cells]
+
+
+def noaa(model_key, target_time, lat, lon):
+    r = noaa_points(model_key, target_time, [(lat, lon)])
+    if r and r[0] is not None:
+        print(f"    {model_key}: from NOAA's AWS file, a few KB")
+        return r[0]
+    return None
 
 
 # ---- dynamical.org: point time series read server-side from the URMA/RTMA archives (https://dynamical.org/api/) ----
@@ -111,7 +257,11 @@ def _dyn_cell(product, lat, lon):
         except (TypeError, KeyError, ValueError):
             _fail("dynamical", "no grid metadata")
             return None
-    x0, y1, d, nx, ny = _DYN_GRID[product]
+    return _cell(lat, lon, *_DYN_GRID[product])
+
+
+def _cell(lat, lon, x0, y1, d, nx, ny):
+    """(y, x) of the cell holding the point, counted from the north-west corner, or None outside the grid."""
     # NDFD CONUS grid: Lambert conformal, standard parallel 25N, central meridian 95W, sphere of radius 6371200 m (checked against the API's own cells at four points)
     p1 = math.radians(25.0); n = math.sin(p1); big_f = math.cos(p1) * math.tan(math.pi / 4 + p1 / 2) ** n / n
     rho = lambda la: 6371200.0 * big_f / math.tan(math.pi / 4 + math.radians(la) / 2) ** n
@@ -359,6 +509,9 @@ def grib_points(model_key, target_time, points):
     -> [(temp_f, None, cloud, wind_mph, None), ...] in the same order, or None. Several stations cost one download, not one each."""
     import shutil, subprocess, tempfile
     from concurrent.futures import ThreadPoolExecutor
+    few = noaa_points(model_key, target_time, points) if len(points) > 1 else None      # one point was tried by extract() already
+    if few:
+        return few
     if not _enabled("gribfast") or model_key not in ("urma", "rtma"):
         return None
     if not ((_gdal_grib_ok and shutil.which("gdallocationinfo")) or _have_pygrib()):
@@ -432,13 +585,14 @@ def gribfast(model_key, target_time, lat, lon):
 
 def extract(model_key, target_time, lat, lon):
     """The API attempt for a tier; None means use the GRIB download.
-    The home station's coordinates never go to a web service: dynamical.org gets its grid cell index, the rest only the local AWS read."""
+    The home station's coordinates never go to a web service: NOAA is asked for a stretch of 256 squares, dynamical.org (only if NOAA fails) for its grid cell index."""
     home = _is_home(lat, lon)
     if model_key in ("urma", "rtma"):
         if home:
-            return dynamical(model_key, target_time, lat, lon) or gribfast(model_key, target_time, lat, lon)
-        return (dynamical(model_key, target_time, lat, lon) or gribstream(model_key, target_time, lat, lon)
-                or gribfast(model_key, target_time, lat, lon))
+            return (noaa(model_key, target_time, lat, lon) or dynamical(model_key, target_time, lat, lon)
+                    or gribfast(model_key, target_time, lat, lon))
+        return (noaa(model_key, target_time, lat, lon) or dynamical(model_key, target_time, lat, lon)
+                or gribstream(model_key, target_time, lat, lon) or gribfast(model_key, target_time, lat, lon))
     if model_key.startswith(("hrrr_f", "rrfs_f")) and not home:
         return openmeteo(model_key, target_time, lat, lon)
     return None
