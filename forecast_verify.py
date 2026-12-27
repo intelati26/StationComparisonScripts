@@ -1152,6 +1152,13 @@ def plot(conn, args):
     return failed
 
 
+def final_forecasts(had, start):
+    """{source: its last value from before a period began} of {source: {run time: value}}.
+    A source whose last run is much older than the others' is left out."""
+    last = {s: max(t for t in runs if t < start) for s, runs in had.items() if any(t < start for t in runs)}
+    return {s: had[s][t] for s, t in last.items() if max(last.values()) - t < timedelta(hours=CHANGE_HOURS)}
+
+
 def board_cells(conn, info, now, ahead, past_days, next_days):
     """{(source, period, date): cell} for the board. A cell is ("miss", forecast,
     forecast - observed), ("running", forecast, None), ("waiting", forecast, None)
@@ -1180,6 +1187,8 @@ def board_cells(conn, info, now, ahead, past_days, next_days):
             obs = truth.get((period, day.isoformat()))
             if obs is not None:
                 observed[period, day] = obs = obs * 100 if period in WET.values() else obs
+            final = final_forecasts({s: runs[s, period, day.isoformat()] for s in newest
+                                     if (s, period, day.isoformat()) in runs}, start)
             for s in newest:
                 had = runs.get((s, period, day.isoformat()), {})
                 if start > now:
@@ -1191,6 +1200,10 @@ def board_cells(conn, info, now, ahead, past_days, next_days):
                 if obs is None:
                     if made:
                         cells[s, period, day] = ("running" if end > now else "waiting", had[max(made)], None)
+                    continue
+                if ahead is None:
+                    if s in final:
+                        cells[s, period, day] = ("miss", final[s], final[s] - obs)
                     continue
                 made = [t for t in made if (day - t.astimezone(tz).date()).days >= ahead]
                 # the last forecast made that many days ahead, not an older one
@@ -1269,7 +1282,8 @@ def main():
     pl.add_argument("--google", action="store_true", help="add Google's forecast, fetched now and not saved")
     bd = sub.add_parser("board", help="draw the latest misses and the latest forecast changes to a PNG")
     bd.add_argument("--station", required=True, help="station(s), comma-separated")
-    bd.add_argument("--ahead", type=int, default=1, help="judge the forecasts made this many days ahead (default 1)")
+    bd.add_argument("--ahead", type=int, help="judge the forecasts made this many days ahead (default: the "
+                    "final ones, the last before the day or night began)")
     bd.add_argument("--offline", action="store_true", help="do not fetch the newest observations")
     bd.add_argument("--out", help="output file (default: board_STATION.png)")
     st = sub.add_parser("status", help="what has been saved")

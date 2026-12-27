@@ -35,89 +35,95 @@ def _axes(ax, title):
     ax.spines["bottom"].set_color("#bbbbbb")
 
 
-def forecast_png(conn, info, out, extra=None, past_days=5):
-    """The latest run's forecasts after the last few observed days. extra:
-    {source: rows} drawn but not in the database. False if nothing is saved."""
+def forecast_png(conn, info, out, extra=None, past_days=4):
+    """A column a day with the sources side by side: their final forecasts and the
+    observation (black bar) on past days, their newest forecasts on the days to come.
+    extra: {source: rows} drawn but not in the database. False if nothing is saved."""
     station, tz = info["station"], ZoneInfo(info["tz"])
     run = conn.execute("SELECT MAX(run_time) FROM forecast_issued WHERE station=?", (station,)).fetchone()[0]
     if run is None:
         return False
-    fc = defaultdict(dict)                              # source: {(element, date): (F, PoP)}
-    for r in conn.execute("SELECT * FROM forecast_issued WHERE station=? AND run_time=?", (station, run)):
-        fc[r["source"]][r["element"], date.fromisoformat(r["valid_date"])] = (r["temp_f"], r["pop"])
-    for source, rows in (extra or {}).items():
-        fc[source] = {(e, d): (t, p) for e, d, t, p in rows}
-    sources = [s for s in STYLE if s in fc]
     local = fv.parse_time(run).astimezone(tz)
-    day0 = local.date()
-    first, last = day0 - timedelta(days=past_days), max(d for s in sources for _, d in fc[s])
+    today = local.date()
+    first = today - timedelta(days=past_days)
+    runs = defaultdict(lambda: defaultdict(dict))       # (period, date): {source: {run time: value}}
+    for r in conn.execute("SELECT * FROM forecast_issued WHERE station=? AND valid_date>=?", (station, first.isoformat())):
+        t, d = fv.parse_time(r["run_time"]), date.fromisoformat(r["valid_date"])
+        runs[r["element"], d][r["source"]][t] = r["temp_f"]
+        if r["pop"] is not None:
+            runs[fv.WET[r["element"]], d][r["source"]][t] = r["pop"]
+    fc = {(p, d): fv.final_forecasts(had, fv.window(info["tz"], p, d)[0]) for (p, d), had in runs.items()}
+    for source, rows in (extra or {}).items():
+        for element, d, temp, pop in rows:
+            for p, value in ((element, temp), (fv.WET[element], pop)):
+                if value is not None and fv.window(info["tz"], p, d)[0] > fv.parse_time(run):
+                    fc.setdefault((p, d), {})[source] = value
     truth = {(r["element"], date.fromisoformat(r["valid_date"])): r["value"] for r in conn.execute(
         "SELECT * FROM forecast_truth WHERE station=? AND valid_date>=?", (station, first.isoformat()))}
     normals = {r["mmdd"]: r for r in conn.execute("SELECT * FROM forecast_normals WHERE station=?", (station,))}
-    x = lambda d, element="max": (d - day0).days + (0.5 if element in ("min", "wet_night") else 0)
-    dodge = {s: 0.13 * (i - (len(sources) - 1) / 2) for i, s in enumerate(sources)}
-
-    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(13, 8.6), sharex=True, height_ratios=(2.5, 1))
+    sources = [s for s in STYLE if any(s in v for v in fc.values())]
+    if not sources:
+        return False
+    last = max(d for (_, d), v in fc.items() if v)
     days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
-    for element, column in (("max", "tmax"), ("min", "tmin")):
-        line = [(x(d, element), normals[(d + timedelta(days=element == "min")).strftime("%m-%d")][column])
-                for d in days if (d + timedelta(days=element == "min")).strftime("%m-%d") in normals]
-        if line:
-            ax.plot(*zip(*line), color="#a8a8a8", linewidth=1.2, linestyle=(0, (5, 4)), zorder=1,
-                    label="1991-2020 normal" if element == "max" else None)
-        above = element == "max"
-        labels = {}                                     # one number a period: observed, else NWS, else the next source
-        for s in [s for s in ("nws", "nbm", "wu", "ow", "google") if s in fc]:
-            for (e, d), (t, _) in fc[s].items():
-                if e == element and (e, d) not in truth:
-                    labels.setdefault(d, []).append(t)
-        for s in sources:
-            pts = sorted((x(d, e) + dodge[s], t) for (e, d), (t, _) in fc[s].items() if e == element)
-            name, color, marker = STYLE[s]
-            ax.plot(*zip(*pts), color=color, marker=marker, markersize=8, linewidth=2, markeredgecolor="white",
-                    markeredgewidth=1.2, zorder=3, label=name if above else None)
-        seen = sorted((x(d, e), t) for (e, d), t in truth.items() if e == element)
-        if seen:
-            ax.plot(*zip(*seen), color=INK, marker="o", markersize=8, linewidth=2, markeredgecolor="white",
-                    markeredgewidth=1.2, zorder=4, label="Observed (ASOS)" if above else None)
-        for px, value, edge in ([(a, b, b) for a, b in seen] +
-                                [(x(d, element), v[0], max(v) if above else min(v)) for d, v in labels.items()]):
-            ax.annotate(f"{value:.0f}", (px, edge), xytext=(0, 9 if above else -9), textcoords="offset points",
-                        ha="center", va="bottom" if above else "top", fontsize=9, color=INK, path_effects=HALO, zorder=6)
-    _axes(ax, "Highs (upper) and overnight lows (lower), F")
-    ax.margins(y=0.12)
+    slot = 0.84 / len(sources)
+    at = lambda i, s: i + (sources.index(s) - (len(sources) - 1) / 2) * slot
 
-    width = 0.4 / max(len(sources), 1)
-    for i, s in enumerate(sources):
-        bars = [(x(d, e) + (i - (len(sources) - 1) / 2) * width, p)
-                for (e, d), (_, p) in fc[s].items() if p is not None]
-        if bars:
-            ax2.bar(*zip(*bars), width=width * 0.86, color=STYLE[s][1])
-    fell = [x(d, e) for (e, d), v in truth.items() if e in fv.WET.values() and v]
-    if fell:
-        ax2.plot(fell, [6] * len(fell), linestyle="none", marker="v", markersize=9, color=INK,
-                 label="Observed: 0.01 in or more")
-        ax2.legend(loc="upper left", frameon=False, fontsize=9, labelcolor=INK)
-    _axes(ax2, "Chance of precipitation, day and night, %")
-    ax2.set_ylim(0, 105)
-    now = (local.hour + local.minute / 60 - 13) / 24
-    for a in (ax, ax2):
-        a.axvline(now, color=SOFT, linewidth=1)
-        for d in days:
-            if d.weekday() >= 5:
-                a.axvspan(x(d) - 0.25, x(d) + 0.75, color="#f6f6f6", zorder=0)
-    ax.annotate("fetched", (now, 1), xycoords=("data", "axes fraction"), xytext=(4, -3),
-                textcoords="offset points", va="top", fontsize=8.5, color=SOFT)
-    ax2.set_xticks([x(d) + 0.25 for d in days], [f"{d:%a}\n{d.month}/{d.day}" for d in days])
-    ax2.set_xlim(x(first) - 0.3, x(last) + 0.8)
-    fig.text(0.045, 0.985, f"{station}  {info['name']}", va="top", fontsize=14, fontweight="bold", color=INK)
-    fig.text(0.045, 0.935, f"Forecasts fetched {local:%a %b} {local.day}, {local:%H:%M %Z}. A low belongs to the "
-             "night after its date. Numbers: observed, then NWS, then NBM.", fontsize=9.5, color=SOFT)
-    handles, names = ax.get_legend_handles_labels()
-    fig.legend(handles, names, loc="upper right", bbox_to_anchor=(0.985, 0.99), ncol=len(names), frameon=False,
-               fontsize=9, labelcolor=INK, columnspacing=1.3, handletextpad=0.5)
-    fig.tight_layout(rect=(0.01, 0, 1, 0.93))
-    fig.savefig(out, dpi=150, facecolor="white")
+    fig, axes = plt.subplots(4, 1, figsize=(max(9, 1.12 * len(days) + 0.8), 12), sharex=True,
+                             height_ratios=(3, 3, 1.25, 1.25))
+    for ax, (period, title) in zip(axes, (("max", "High, F"), ("min", "Overnight low, F (the night after the date)"),
+                                          ("wet_day", "Chance of rain by day, %"),
+                                          ("wet_night", "Chance of rain by night, %"))):
+        _axes(ax, title)
+        rain = period in fv.WET.values()
+        ax.tick_params(length=0)
+        for i, d in enumerate(days):
+            if i % 2:
+                ax.axvspan(i - 0.5, i + 0.5, color="#f5f5f5", zorder=0)
+            obs = truth.get((period, d))
+            if rain and obs is not None:
+                ax.text(i, 143, "wet" if obs else "dry", ha="center", va="center", fontsize=10.5, fontweight="bold", color=INK)
+            elif obs is not None:
+                ax.plot([i - 0.46, i + 0.46], [obs, obs], color=INK, linewidth=2.5, solid_capstyle="butt", zorder=2)
+                ax.text(i, 1.0, f"{obs:.0f}", transform=ax.get_xaxis_transform(), ha="center", va="top",
+                        fontsize=11.5, fontweight="bold", color=INK)
+            normal = normals.get((d + timedelta(days=period == "min")).strftime("%m-%d"))
+            if normal and not rain:
+                v = normal["tmax" if period == "max" else "tmin"]
+                ax.plot([i - 0.5, i + 0.5], [v, v], color="#a8a8a8", linewidth=1.2, linestyle=(0, (4, 3)), zorder=1)
+            for s, value in fc.get((period, d), {}).items():
+                _, color, marker = STYLE[s]
+                if rain:
+                    ax.bar(at(i, s), value, width=slot * 0.8, color=color, zorder=3)
+                else:
+                    ax.plot(at(i, s), value, marker=marker, markersize=9, color=color, markeredgecolor="white",
+                            markeredgewidth=0.8, zorder=4)
+                under = not rain and obs is not None and value < obs        # keep clear of the bar
+                ax.annotate(f"{value:.0f}", (at(i, s), value), xytext=(0, -8 if under else 2 if rain else 8),
+                            textcoords="offset points", ha="center", va="top" if under else "bottom",
+                            fontsize=8 if rain else 9.5, color=INK, path_effects=HALO, zorder=5)
+        if rain:
+            ax.set_ylim(0, 160)
+            ax.set_yticks([0, 50, 100])
+        else:
+            lo, hi = ax.get_ylim()
+            ax.set_ylim(lo - 0.10 * (hi - lo), hi + 0.16 * (hi - lo))       # room for the observed row
+        ax.axvline(past_days + 0.5, color=SOFT, linewidth=1)
+        ax.set_xticks(range(len(days)), [f"{'Today' if d == today else f'{d:%a}'}\n{d.month}/{d.day}" for d in days])
+        ax.tick_params(labelbottom=True, labelsize=9.5)
+    axes[0].set_xlim(-0.5, len(days) - 0.5)
+    fig.text(0.02, 0.99, f"{station}  {info['name']}", va="top", fontsize=14, fontweight="bold", color=INK)
+    fig.text(0.02, 0.965, f"Forecasts of {local:%a %b} {local.day}, {local:%H:%M %Z}. Days gone by show each source's "
+             "final forecast, the last before the day or night began.", va="top", fontsize=9.5, color=SOFT)
+    from matplotlib.lines import Line2D
+    handles = [Line2D([], [], color=STYLE[s][1], marker=STYLE[s][2], markersize=9, linestyle="none", label=STYLE[s][0])
+               for s in sources]
+    handles += [Line2D([], [], color=INK, linewidth=2.5, label="Observed (bold number)"),
+                Line2D([], [], color="#a8a8a8", linewidth=1.2, linestyle=(0, (4, 3)), label="1991-2020 normal")]
+    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.013, 0.95), ncol=len(handles), frameon=False,
+               fontsize=10, labelcolor=INK, columnspacing=1.4, handletextpad=0.4)
+    fig.tight_layout(rect=(0.005, 0, 1, 0.925), h_pad=1.2)
+    fig.savefig(out, dpi=140, facecolor="white")
     plt.close(fig)
     return True
 
@@ -238,20 +244,20 @@ def _tint(value, full, colors):
 
 
 def board_png(conn, info, now, ahead, out, past_days=4, next_days=6):
-    """Past days: how far off each source was. Coming days: its newest forecast
-    and the change since the run before. Today is in the middle."""
+    """A sheet. Past days: each source's forecast and how far off it was. Coming days:
+    its newest forecast and the change since the run before. Today is in the middle."""
     cells, observed, newest, before = fv.board_cells(conn, info, now, ahead, past_days, next_days)
     today = now.astimezone(ZoneInfo(info["tz"])).date()
     days = [today + timedelta(days=i) for i in range(-past_days, next_days + 1)]
     normals = {r["mmdd"]: r for r in conn.execute("SELECT * FROM forecast_normals WHERE station=?", (info["station"],))}
     sources = [s for s in fv.SOURCES if s != "ow" or any(k[0] == s for k in cells)]
-    step = len(sources) + 2.0
+    step = len(sources) + 1.6
     heat, water = ("#7fb2ee", "#f3a08c"), ("#d9b98a", "#7fd0c0")      # cooler/warmer, drier/wetter
     blocks = (("High, F", ("max",), heat, 8), ("Overnight low, F", ("min",), heat, 8),
               ("Rain by day, %", ("wet_day",), water, 60), ("Rain by night, %", ("wet_night",), water, 60))
     left, mean_past, mean_next = 2.5, 2.5, 2.5 + 1.25 + len(days)       # columns: labels, mean miss, days, mean change
     col = {d: left + 1.25 + i for i, d in enumerate(days)}
-    height = 1.3 + len(blocks) * step
+    height = 1.9 + len(blocks) * step
     fig = plt.figure(figsize=(14, 0.42 * height + 1.0))
     ax = fig.add_axes((0.01, 0.01, 0.98, 0.98))
     ax.set_xlim(0, mean_next + 1.3)
@@ -261,10 +267,18 @@ def board_png(conn, info, now, ahead, out, past_days=4, next_days=6):
     def text(x, y, t, **kw):
         ax.text(x, y, t, **{"ha": "center", "va": "center", "fontsize": 11, "color": INK, **kw})
 
-    def box(x, y, color, edge="white", w=1.0):
-        inset = 0 if edge == "white" else 0.04          # an outline stays clear of its neighbours
+    def box(x, y, color, edge="#c9c9c9", w=1.0):
+        inset = 0 if edge == "#c9c9c9" else 0.04        # an outline stays clear of its neighbours
         ax.add_patch(plt.Rectangle((x + inset, y - 0.5 + inset), w - 2 * inset, 1 - 2 * inset, facecolor=color,
-                                   edgecolor=edge, linewidth=1.5))
+                                   edgecolor=edge, linewidth=1.5 if inset else 0.8, zorder=2 if inset else 1))
+
+    def pair(x, y, value, delta):
+        if delta is None:
+            text(x + 0.5, y, f"{value:.0f}")
+        else:
+            text(x + 0.31, y, f"{value:.0f}")
+            text(x + 0.74, y, f"{delta:+.0f}" if delta else "0", fontsize=9,
+                 fontweight="bold" if delta else "normal", color=INK if delta else SOFT)
 
     stamp = now.astimezone(ZoneInfo(info["tz"]))
     text(0.05, -1.45, f"{info['station']}  {info['name']}", ha="left", fontsize=15, fontweight="bold")
@@ -272,10 +286,11 @@ def board_png(conn, info, now, ahead, out, past_days=4, next_days=6):
     gaps = {round((newest[s] - before[s]).total_seconds() / 3600) for s in newest if before[s]}
     since = f"{min(gaps)} h earlier" if len(gaps) == 1 else "at least 6 h earlier"
     text(0.05, -0.75, f"{stamp:%a %b} {stamp.day}, {stamp:%H:%M %Z}", ha="left", fontsize=10, color=SOFT)
-    text(col[days[0]], -0.75, f"MISSED BY: forecast made {when}, minus observed", ha="left", fontsize=10, fontweight="bold")
+    text(col[days[0]], -0.75, "PAST: final forecast, and its miss (forecast - observed)" if ahead is None else
+         f"PAST: forecast made {when}, and its miss", ha="left", fontsize=10, fontweight="bold")
     text(col[today] + 1.08, -0.75, f"COMING: newest forecast, and change from the run {since}" if gaps else
          "COMING: newest forecast (changes appear after the next run)", ha="left", fontsize=10, fontweight="bold")
-    ax.add_patch(plt.Rectangle((col[today], -0.3), 1, height - 0.75, facecolor="#f3f3f3", edgecolor="none", zorder=0))
+    ax.add_patch(plt.Rectangle((col[today], -0.3), 1, 1.45, facecolor="#dedede", edgecolor="none", zorder=0))
     for d in days:
         text(col[d] + 0.5, 0.15, "Today" if d == today else f"{d:%a}", fontweight="bold")
         text(col[d] + 0.5, 0.72, f"{d.month}/{d.day}", fontsize=9, color=SOFT)
@@ -285,6 +300,13 @@ def board_png(conn, info, now, ahead, out, past_days=4, next_days=6):
     y = 1.9
     for title, (period,), colors, full in blocks:
         rain = period in fv.WET.values()
+        for i in range(len(sources) + 1):               # the sheet's cells
+            shade = "#ececec" if i == 0 else "white"
+            box(0, y + i, shade, w=mean_past)
+            box(mean_past, y + i, shade, w=col[days[0]] - mean_past)
+            for d in days:
+                box(col[d], y + i, "#dedede" if i == 0 and d == today else shade)
+            box(mean_next, y + i, shade, w=1.25)
         text(0.05, y, title, ha="left", fontsize=11.5, fontweight="bold")
         for d in days:                                  # the observed row; normals for the days to come
             if (period, d) in observed:
@@ -309,7 +331,7 @@ def board_png(conn, info, now, ahead, out, past_days=4, next_days=6):
                 x = col[d]
                 if kind == "miss":
                     box(x, y + i, _tint(delta, full, colors))
-                    text(x + 0.5, y + i, f"{delta:+.0f}" if delta else "0")
+                    pair(x, y + i, value, delta)
                 elif kind == "running":
                     box(x, y + i, "white", edge="#8c8c8c")
                     text(x + 0.5, y + i, f"{value:.0f}")
@@ -317,14 +339,7 @@ def board_png(conn, info, now, ahead, out, past_days=4, next_days=6):
                     text(x + 0.5, y + i, f"{value:.0f}", color=SOFT)
                 elif kind == "next":
                     box(x, y + i, _tint(delta, full, colors))
-                    if delta is not None:
-                        text(x + 0.33, y + i, f"{value:.0f}")
-                        text(x + 0.74, y + i, f"{delta:+.0f}" if delta else "0", fontsize=9,
-                             fontweight="bold" if delta else "normal", color=INK if delta else SOFT)
-                    else:
-                        text(x + 0.5, y + i, f"{value:.0f}")
-                else:
-                    text(x + 0.5, y + i, "\u00b7", color="#b5b5b5")
+                    pair(x, y + i, value, delta)
             misses = [abs(c[2]) for c in row.values() if c[0] == "miss"]
             changes = [c[2] for c in row.values() if c[0] == "next" and c[2] is not None]
             if misses:
@@ -332,7 +347,7 @@ def board_png(conn, info, now, ahead, out, past_days=4, next_days=6):
             if changes:
                 text(mean_next + 0.6, y + i, f"{np.mean(changes):+.1f}", fontsize=10.5)
         y += step
-    text(0.05, height - 0.55, "Red: too warm, or raised.  Blue: too cold, or lowered.  Teal: too wet, or raised.  Tan: too dry, "
+    text(0.05, height - 0.45, "Small number: past, the miss; coming, the change.  Red: too warm, or raised.  Blue: too cold, or lowered.  Teal: too wet, or raised.  Tan: too dry, "
          "or lowered.  Outlined: happening now.  ?: not known (yet).  ( ) = 1991-2020 normal.", ha="left", fontsize=9, color=SOFT)
     fig.savefig(out, dpi=140, facecolor="white")
     plt.close(fig)
