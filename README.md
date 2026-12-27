@@ -21,6 +21,7 @@ Set of scripts to compare a personal weather station to observations/other stati
 
 ### Forecast Verification
 - `forecast_verify.py` — Archives Wunderground (The Weather Company), NWS point, OpenWeather and NBM forecasts as issued and scores them against airport ASOS observations (see "Forecast comparison" below)
+- `mrms_map.py` — Radar-estimated rainfall (NOAA MRMS) between any two dates: a map drawn by IEM, and totals at airports (see "Rainfall maps" below)
 
 ### Shared Library
 - `weather_common.py` — Common utilities for database operations, data fetching, and parsing
@@ -117,6 +118,15 @@ Crontab, in Central time. Before 6 AM and before 6 PM standard time, so that the
 - No verdict before 30 dates. More cities steady the averages, but the same day in nearby cities is not independent evidence, so far-apart ones add more. The interval counts dates, not cases.
 - Stations: ASOS sites in the contiguous US. Those with an NWS climate report (KJLN and most larger airports) lose the fewest observations.
 - The method is at the top of the script.
+
+### Rainfall maps
+```bash
+python mrms_map.py --from 2026-07-01 --to 2026-08-31 --range 0 5                  # both days included; Springfield's area
+python mrms_map.py --from 2026-07-01 --to 2026-08-31 --show departure             # or percent (of average)
+python mrms_map.py --from 2026-07-01 --station KJLN,KSGF                          # through yesterday, with airport totals
+python mrms_map.py --from 2026-07-01 --state MO                                   # or --county MOC097, --wfo TSA
+```
+Needs only `requests`. Drawn by [IEM's Autoplot 84](https://mesonet.agron.iastate.edu/plotting/auto/?q=84) from MRMS (since 2001), PRISM or Stage IV (`--source`). The airport totals are for a grid cell of about 8 miles, coarser than the map.
 
 ### Advanced Usage
 ```bash
