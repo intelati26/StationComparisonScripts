@@ -757,7 +757,7 @@ def collect(conn, args):
         sources.remove("wu")
     ow_key = os.environ.get("OPENWEATHER_API_KEY")
     if "ow" in sources and not ow_key:
-        if sources != list(SOURCES):                    # optional, unless asked for by name
+        if split(args.sources) != list(SOURCES):                    # optional, unless asked for by name
             failures.append("ow: OPENWEATHER_API_KEY is not in the environment or .env")
         sources.remove("ow")
     if "nbm" in sources:
