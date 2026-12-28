@@ -24,9 +24,16 @@ station_obs, NOT the model wind_speed.
 Daily bias & SD summary uses LOCAL MIDNIGHT (not UTC) as the cutoff for
 each calendar day, matching sunrise/sunset timing.
 
-Daily extremes: for each station (top panel) and the bias analysis
-(bottom panel), a marker is plotted at each calendar day's max and min
-value (local midnight-to-midnight), annotated with the time and value.
+Averages (the mean, the 6-hour blocks, the daily summary) use analysis hours
+only: after the last URMA/RTMA hour the bias against HRRR is drawn, dotted,
+but not counted, because a forecast cannot check a sensor.
+
+Outages: nothing is filled in across more than 2 hours without station
+readings, or 3 without model hours. The bias line breaks there.
+
+Extremes: for each station (top panel) a marker is plotted at the max and
+min of each local 8am-8am period; for the bias (bottom panel), at those of
+the whole window. The rows above each panel give the values and UTC times.
 
 Usage:
     python plotter.py                     # Default: 48 hours
@@ -289,6 +296,31 @@ def print_sd_coverage_diagnostic(unified_sd, cutoff, plot_end, lat, lon):
         ratio = (sum(night_vals) / len(night_vals)) / (sum(day_vals) / len(day_vals))
         print(f"  Night/Day ratio: {ratio:.2f}x")
     print("  ------------------------------------")
+
+
+def interpolate_short(series, max_gap):
+    """Interpolate in time, but only between values at most `max_gap` apart.
+    Plain interpolate() bridges any interior gap, so a day-long outage became a
+    straight line that was then scored as if it had been measured."""
+    filled = series.interpolate(method="time", limit_area="inside")
+    known = pd.Series(series.index, index=series.index).where(series.notna())
+    return filled.where((known.bfill() - known.ffill()) <= max_gap)
+
+
+def at_location(df, lat, lon, tolerance=0.05):
+    """Only the rows for the stored location nearest (lat, lon). The table is
+    keyed by location too, so one that holds several would otherwise put
+    another place's hours on this plot."""
+    if df.empty:
+        return df
+    distance = (df["latitude"] - lat).abs() + (df["longitude"] - lon).abs()
+    near = df.loc[distance.idxmin(), ["latitude", "longitude"]]
+    keep = (((df["latitude"] - near["latitude"]).abs() < tolerance)
+            & ((df["longitude"] - near["longitude"]).abs() < tolerance))
+    if not keep.all():
+        print(f"  Model rows for other locations left out: {int((~keep).sum())}")
+    # nearest last, so that drop_duplicates(keep="last") prefers it
+    return df[keep].assign(_d=distance[keep]).sort_values(["valid_time", "_d"], ascending=[True, False]).drop(columns="_d")
 
 
 def compute_period_stats(error_series, period_start, period_end):
@@ -747,7 +779,7 @@ def main():
                               "Matches tools that don't exclude calm from the "
                               "directional bins; no effect without --windrose."))
     parser.add_argument("--tz", default=DEFAULT_TZ,
-                        help=f"IANA zone for the 8am-8am local period table "
+                        help=f"IANA zone for the local days and 8am-8am periods "
                              f"(default: {DEFAULT_TZ})")
     args = parser.parse_args()
     tz = get_tz(args.tz)
@@ -1180,9 +1212,10 @@ def main():
     # "now" are wanted for the forecast-extension display, only the lower
     # bound trims years of backfilled history we're not plotting.
     df_model = pd.read_sql(
-        "SELECT model, valid_time, temp_f, temp_sd, precip, cloud_cover "
+        "SELECT model, valid_time, latitude, longitude, temp_f, temp_sd, precip, cloud_cover "
         "FROM model_analysis WHERE valid_time >= ? ORDER BY valid_time",
         conn, params=[cutoff_iso], parse_dates=["valid_time"])
+    df_model = at_location(df_model, args.lat, args.lon)
 
     # Cold-pool rows (written by hyperlocal/forecast_to_db.py and adjusted_to_db.py): say what was found, so an empty plot is explained.
     cp_kinds = (("coldpool", "URMA-adjusted"), ("coldpool_fc", "adjusted forecast"), ("coldpool_bf", "backfill"))
@@ -1640,7 +1673,7 @@ def main():
         combined_df = pd.concat([model_df, station_df], axis=1, sort=False)
         combined_df = combined_df[combined_df.index.notnull()]
         combined_df = combined_df.sort_index()
-        # limit_area="inside" is load-bearing: plain interpolate(method="time")
+        # interpolate_short's limit_area="inside" is load-bearing: plain interpolate(method="time")
         # doesn't just fill interior gaps, it also forward-fills trailing
         # NaNs with the last real value (and would back-fill leading ones
         # too). Without this, once either the model cascade or the station
@@ -1651,10 +1684,10 @@ def main():
         # --no-model that's URMA/RTMA only, so this interpolation can't
         # smuggle HRRR forecast values in past the RTMA frontier either;
         # the model column simply has nothing beyond it to interpolate from.
-        combined_df["model_interpolated"] = combined_df["model_val"].interpolate(
-            method="time", limit_area="inside")
-        combined_df["station_interpolated"] = combined_df["station_val"].interpolate(
-            method="time", limit_area="inside")
+        combined_df["model_interpolated"] = interpolate_short(
+            combined_df["model_val"], pd.Timedelta(hours=3))
+        combined_df["station_interpolated"] = interpolate_short(
+            combined_df["station_val"], STATION_GAP_THRESHOLD)
 
         # temp_sd needs the same treatment as model_val: it's only known
         # at the model's native hourly valid_times, but error_df's index
@@ -1668,17 +1701,23 @@ def main():
         # range either.
         if not sd_for_bias.empty:
             sd_df = sd_for_bias.reindex(combined_df.index.union(sd_for_bias.index))
-            sd_df = sd_df.sort_index().interpolate(method="time", limit_area="inside")
+            sd_df = interpolate_short(sd_df.sort_index(), pd.Timedelta(hours=3))
             combined_df["sd_interpolated"] = sd_df.reindex(combined_df.index)
         else:
             combined_df["sd_interpolated"] = np.nan
 
         error_df = combined_df.dropna(subset=["station_interpolated", "model_interpolated"]).copy()
         error_df = error_df[(error_df.index >= cutoff) & (error_df.index <= now_utc)]
+        # Past the last analysis hour the model is HRRR: drawn below, but in no average.
+        after_df = error_df[error_df.index >= regime_split]
+        error_df = error_df[error_df.index <= regime_split]
 
         if not error_df.empty:
             error_series = error_df["model_interpolated"] - error_df["station_interpolated"]
-            timestamps = error_df.index
+            # For drawing: an empty point in each outage, so that lines and shading break there.
+            holes = error_df.index[1:][np.diff(error_df.index) > STATION_GAP_THRESHOLD]
+            timestamps = error_df.index.union(holes - pd.Timedelta(seconds=1))
+            error_drawn = error_series.reindex(timestamps)
 
             n_total = len(error_df)
             bias_sum = error_series.sum()
@@ -1696,15 +1735,16 @@ def main():
             # upper cap, so a long enough range pushed it past 1.0 and
             # matplotlib's subplots_adjust raised "bottom cannot be >= top".
             MAX_SUMMARY_DAYS = 21
-            daily_groups = list(error_series.groupby(error_series.index.date))
+            daily_groups = list(error_series.groupby(error_series.index.tz_convert(tz).date))
             truncated_days = 0
             if len(daily_groups) > MAX_SUMMARY_DAYS:
                 truncated_days = len(daily_groups) - MAX_SUMMARY_DAYS
                 daily_groups = daily_groups[-MAX_SUMMARY_DAYS:]
             for day_date, day_errors in daily_groups:
-                day_start = pd.Timestamp(day_date, tz="UTC")
-                day_end = day_start + pd.Timedelta(days=1)
-                is_in_progress = (day_start.date() == now_utc.date())
+                # local midnight to local midnight: 23 or 25 hours when the clocks change
+                day_start = pd.Timestamp(day_date).tz_localize(tz)
+                day_end = pd.Timestamp(day_date + timedelta(days=1)).tz_localize(tz)
+                is_in_progress = day_start <= now_utc < day_end
 
                 fd_end = min(day_end, now_utc)
                 fd_bias, fd_sd, fd_n = compute_period_stats(error_series, day_start, fd_end)
@@ -1794,13 +1834,17 @@ def main():
                     print()
             print("-------------------------------------------")
 
-            ax2.plot(timestamps, error_series, linestyle="-", linewidth=0.8, color="crimson",
+            ax2.plot(timestamps, error_drawn, linestyle="-", linewidth=0.8, color="crimson",
                      alpha=0.6, zorder=2, label="Bias (Interp. Ambient)")
+            if len(after_df) > 1:
+                ax2.plot(after_df.index, after_df["model_interpolated"] - after_df["station_interpolated"],
+                         linestyle=":", linewidth=1.8, color="purple", alpha=0.7, zorder=2,
+                         label="Bias against HRRR (in no average)")
             # Daily max/min moved to a summary row above the plot (see
             # add_extremes_header) -- same reasoning as ax1 above.
             print_daily_extremes(error_series, label_prefix="Bias ")
 
-            ax2.plot(timestamps, rolling_bias, linestyle="-", linewidth=2.0, color="darkred",
+            ax2.plot(timestamps, rolling_bias.reindex(timestamps), linestyle="-", linewidth=2.0, color="darkred",
                      zorder=3, label="3-Hr Rolling Average Bias")
 
             if coldpool_series is not None:
@@ -1834,13 +1878,13 @@ def main():
 
             ax2.axhline(0, color="black", linestyle="-", linewidth=0.8, alpha=0.7, zorder=1)
 
-            ax2.fill_between(timestamps, error_series, 0, where=(error_series > 0),
+            ax2.fill_between(timestamps, error_drawn, 0, where=(error_drawn > 0),
                              color="royalblue", alpha=0.2, interpolate=True, zorder=1)
-            ax2.fill_between(timestamps, error_series, 0, where=(error_series < 0),
+            ax2.fill_between(timestamps, error_drawn, 0, where=(error_drawn < 0),
                              color="crimson", alpha=0.2, interpolate=True, zorder=1)
 
             if not sd_for_bias.empty:
-                error_sd = error_df["sd_interpolated"]
+                error_sd = error_df["sd_interpolated"].reindex(timestamps)
                 if error_sd.notna().any():
                     # Drawn UNDER the data lines (zorder=1, below the
                     # crimson/darkred zorder=2/3) so the actual line shape
@@ -1857,6 +1901,9 @@ def main():
                                      label="Model Stencil Uncertainty (+/-1sigma, real values only)")
 
             # --- 6-HOUR BLOCK MEAN SEGMENTS WITH BADGES ---
+            # The mean wind of the same blocks; looking the raw series up at the block's end gave that one reading instead.
+            block_wind = (station_wind_series.resample("6h", closed="right", label="right").mean()
+                          if not station_wind_series.empty else station_wind_series)
             y_min, y_max = ax2.get_ylim()
             # Badges were at 10% up from the bottom -- but a daily MINIMUM
             # is, by definition, also near the bottom of the range, so
@@ -1895,8 +1942,8 @@ def main():
                 sign_str = "+" if bias_val > 0 else ""
                 badge_text = f"{sign_str}{bias_val:.1f}F"
 
-                if not station_wind_series.empty and t in station_wind_series.index:
-                    wind_val = station_wind_series[t]
+                if t in block_wind.index:
+                    wind_val = block_wind[t]
                     if not pd.isna(wind_val):
                         badge_text += f"\n{wind_val:.0f}mph"
 
