@@ -36,6 +36,7 @@ p.add_argument("--sd", type=float, default=float(os.environ.get("HYPERLOCAL_SD")
 p.add_argument("--decimals", type=int, default=1, help="decimals of the coordinates sent (1 is about 10 km)")
 p.add_argument("--fc-sd", type=float, default=float(os.environ.get("HYPERLOCAL_FC_SD") or 2.3), help="the forecast's own error in F, added in quadrature to the equation's margin for the 99%% lowest (default 2.3, from 287 nights of NBS forecasts; 0 for the equation's margin alone)")
 p.add_argument("--no-lowest", action="store_true", help="hide the 99%% lowest")
+p.add_argument("--ramp", nargs=2, type=float, metavar=("START", "LENGTH"), default=[float(x) for x in (os.environ.get("HYPERLOCAL_RAMP") or "0 2").replace(",", " ").split()], help="when the drop fades in: START hours from sunset (negative = before), over LENGTH hours (default 0 2, assumed; analysis/evening_ramp.py measures it; or HYPERLOCAL_RAMP in .env)")
 p.add_argument("--table", action="store_true", help="print every night hour")
 p.add_argument("--nws", action="store_true", help="the default now: the temperature, dewpoint and cloud come from the NWS hourly forecast (US only); the wind aloft is the HRRR's")
 p.add_argument("--hrrr", action="store_true", help="take the temperature, dewpoint and cloud from the HRRR instead of the NWS hourly forecast (also what is used when the NWS does not answer)")
@@ -108,9 +109,10 @@ def night(t):
         if i + 1 >= len(sun):
             break
         nxt = sun[i + 1][0]
-        if sett <= t < nxt + timedelta(hours=2):
-            if t < sett + timedelta(hours=2):
-                return (t - sett).total_seconds() / 7200
+        begin = sett + timedelta(hours=a.ramp[0])
+        if begin <= t < nxt + timedelta(hours=2):
+            if t < begin + timedelta(hours=a.ramp[1]):
+                return (t - begin).total_seconds() / 3600 / a.ramp[1]
             return 1.0 if t < nxt else 1 - (t - nxt).total_seconds() / 7200
     return 0.0
 
@@ -233,7 +235,7 @@ if SD and not a.no_lowest:
     SD += f" (99% {LOWEST:.0f})"
 zt = lambda t: (t - OFFSET).strftime("%Y-%m-%dT%H:%M:%SZ")
 NIGHT_DATE = (rows[0][0] - timedelta(days=1) if rows[0][0].hour < 12 else rows[0][0]).strftime("%Y-%m-%d")      # the evening the night began
-PAYLOAD = {"night_date": NIGHT_DATE, "as_of_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "low": round(LOW, 1), "equation_low": round(pl[6], 1), "low_utc": zt(pl[0]), "forecast_low": round(fl[1], 1), "rule": round(rule, 1), "bias": a.bias, "sd": a.sd, "lowest99": round(LOWEST, 1), "amp": a.amp, "source": LABEL, "td_adjust": adj,
+PAYLOAD = {"night_date": NIGHT_DATE, "as_of_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "low": round(LOW, 1), "equation_low": round(pl[6], 1), "low_utc": zt(pl[0]), "forecast_low": round(fl[1], 1), "rule": round(rule, 1), "bias": a.bias, "sd": a.sd, "lowest99": round(LOWEST, 1), "amp": a.amp, "ramp": a.ramp, "sunset_utc": zt(min((s for _, s in sun), key=lambda s: abs((s - datetime.strptime(NIGHT_DATE, "%Y-%m-%d") - timedelta(hours=18)).total_seconds()))), "source": LABEL, "td_adjust": adj,
            "utc_offset_seconds": d.get("utc_offset_seconds") or 0, "cloud_mean": round(cloud), "wind_aloft_max": round(umax),
            "hours": [{"utc": zt(t), "forecast": round(temp, 1), "dewpoint": round(td, 1), "cloud": cl, "night": round(night(t), 3), "wind_aloft": round(u, 1), "drop": round(dr, 2), "final": round(pr, 1)} for t, temp, td, cl, u, dr, pr in rows]}
 if a.log is not None:

@@ -10,7 +10,7 @@ removing it made the leave-one-night-out error worse; everything else was tried 
 | term | form | value | why it stays (cross-validated error without it) |
 |---|---|---|---|
 | A | maximum drop | 10 F | the scale |
-| N(t) night | 0 by day; ramps 0 to 1 over the 2 h after sunset; 1 until sunrise; ramps down over 2 h | | structural: the effect exists only at night |
+| N(t) night | 0 by day; ramps 0 to 1 over the 2 h after sunset; 1 until sunrise; ramps down over 2 h | | structural: the effect exists only at night. The 2 h is assumed: the fit uses only later hours. `analysis/evening_ramp.py` measures it, `low.py --ramp START LENGTH` (or HYPERLOCAL_RAMP) sets it |
 | W wind | exp(-(U / 30 mph)^3), U = the wind about 450 m above the ground (the HRRR's pressure levels interpolated in height; 925 hPa where the ground is near 300 m) | threshold about 30 mph aloft | 2.37 F without any wind term; 1.71 F with the 925 hPa forecast wind against 1.89 F with URMA's 10 m wind and 1.98 F with HRRR's 10 m wind |
 | cloud | 1 - 0.8 x cloud fraction | linear | 2.35 F without it; linear beats squared and exponential |
 | dryness | min(1, (T - Td) / 12 F); T the forecast temperature, Td the station's dewpoint read in the evening | 12 F | 2.25 F without it (URMA's dewpoint does not help; the station's own does) |

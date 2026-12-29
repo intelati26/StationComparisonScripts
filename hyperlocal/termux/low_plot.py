@@ -26,6 +26,10 @@ dark = "#14111f"; fg = "#e8e6f0"
 fig, ax = plt.subplots(3, 1, figsize=(7.2, 7.0), dpi=130, sharex=True, gridspec_kw={"height_ratios": [3, 1.9, 1.1]}, facecolor=dark)
 for a in ax:
     a.set_facecolor(dark); a.tick_params(colors=fg, labelsize=8); [s.set_color("#59546e") for s in a.spines.values()]; a.grid(alpha=0.2)
+if "sunset_utc" in d:
+    ss = datetime.fromisoformat(d["sunset_utc"].replace("Z", "+00:00")).astimezone(tz)
+    for a in ax: a.axvline(ss, color="#ffb74d", lw=1.1, ls="--")
+    ax[1].annotate(f"sunset {ss.hour % 12 or 12}:{ss:%M}", (ss, 0.02), textcoords="offset points", xytext=(4, 2), color="#ffb74d", fontsize=7.5)
 a = ax[0]
 a.plot(t, fc, color="#8f8aa6", lw=1.6, ls="--", label=f"{d['source']} forecast (low {d['forecast_low']:.0f} F)")
 a.plot(t, [h["dewpoint"] for h in H], color="#5ec8d8", lw=1.5, ls="--", label="dewpoint the equation uses")
@@ -45,10 +49,10 @@ import math
 A = d["amp"]
 fw = [math.exp(-(h["wind_aloft"] / 30.0) ** 3) for h in H]; fcl = [1 - 0.8 * h["cloud"] / 100 for h in H]
 fd = [min(1.0, max(0.0, h["forecast"] - h["dewpoint"]) / 12.0) for h in H]
-# the equation's own night ramp (0 by day, up over 2 h after sunset, down over 2 h after sunrise); older low.py output lacks it, so back it out of the drop
+# the equation's own night ramp (0 by day, up over 2 h after sunset unless --ramp says otherwise, down over 2 h after sunrise): not darkness; older low.py output lacks it, so back it out of the drop
 fn = [h["night"] if "night" in h else (min(1.0, h["drop"] / (A * w * c_ * d_)) if A * w * c_ * d_ > 1e-9 else 0.0) for h, w, c_, d_ in zip(H, fw, fcl, fd)]
 share = [h["drop"] / A for h in H]
-lines = (("night", fn, "#b39ddb"), ("wind", fw, "#6ec6ff"), ("cloud", fcl, "#b0b0b0"), ("dryness", fd, "#5ec8d8"))
+lines = (("sunset fade-in", fn, "#b39ddb"), ("wind", fw, "#6ec6ff"), ("cloud", fcl, "#b0b0b0"), ("dryness", fd, "#5ec8d8"))
 for name, v, col in lines: ax[1].plot(t, v, color=col, lw=1.6)
 ax[1].fill_between(t, share, color="#ff9f6e", alpha=0.3); ax[1].plot(t, share, color="#ff9f6e", lw=2.4)
 ly = -1.0

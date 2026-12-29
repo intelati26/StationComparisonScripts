@@ -53,6 +53,10 @@ t0, t1 = (S[0][0] if S else T[0]) - timedelta(hours=1), T[-1] + timedelta(hours=
 for x in ax:
     x.axvspan(T[0], T[-1], color="#6250d6", alpha=0.06, zorder=0); x.grid(alpha=0.25)
     x.axvline(now.replace(tzinfo=None) + off, color="red", lw=1.2, alpha=0.6, zorder=2)
+if "sunset_utc" in j:
+    sunset = loc(j["sunset_utc"])
+    for x in ax: x.axvline(sunset, color="darkorange", lw=1.2, ls="--", zorder=2)
+    ax[1].annotate(f"sunset {sunset.hour % 12 or 12}:{sunset:%M}", (sunset, 0.02), textcoords="offset points", xytext=(4, 2), fontsize=8, color="darkorange")
 top = ax[0]
 if S:
     top.plot([t for t, _ in S], [v for _, v in S], color="crimson", lw=1.6, label="station (hourly mean)")
@@ -77,10 +81,10 @@ A = j["amp"]
 fw = [math.exp(-(h["wind_aloft"] / 30.0) ** 3) for h in H]
 fc = [1 - 0.8 * h["cloud"] / 100 for h in H]
 fd = [min(1.0, max(0.0, h["forecast"] - h["dewpoint"]) / 12.0) for h in H]
-# the equation's own night ramp (0 by day, up over 2 h after sunset, down over 2 h after sunrise); older low.py output lacks it, so back it out of the drop
+# the equation's own night ramp (0 by day, up over 2 h after sunset unless --ramp says otherwise, down over 2 h after sunrise): not darkness; older low.py output lacks it, so back it out of the drop
 fn = [h["night"] if "night" in h else (min(1.0, h["drop"] / (A * w * c_ * d_)) if A * w * c_ * d_ > 1e-9 else 0.0) for h, w, c_, d_ in zip(H, fw, fc, fd)]
 share = [h["drop"] / A for h in H]
-lines = (("night", fn, "#7e57c2"), ("wind 450 m up", fw, "#2a78d6"), ("cloud", fc, "gray"), ("dryness (temp - dew)", fd, "teal"))
+lines = (("sunset fade-in", fn, "#7e57c2"), ("wind 450 m up", fw, "#2a78d6"), ("cloud", fc, "gray"), ("dryness (temp - dew)", fd, "teal"))
 for name, v, col in lines:
     ax[1].plot(T, v, color=col, lw=1.8, marker="o", ms=3)
 ly = -1.0                                                  # the names at the right end, kept 0.07 apart (two lines can end at the same value)
