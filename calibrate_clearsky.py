@@ -13,7 +13,6 @@ site's elevation, typical haze, or this specific sensor's cosine
 response at low sun angles. All three show up the same way in the
 data: "measured solar runs consistently high or low relative to
 Haurwitz at a given sun angle." This script measures that directly
-from station_ids import AMBIENT_ID
 from the station's own history instead of guessing at it.
 
 METHOD (--method clear-days, the default; --method percentile is the original):
@@ -66,6 +65,7 @@ import pandas as pd
 from astral import Observer
 from astral.sun import elevation
 
+from station_ids import AMBIENT_ID
 from weather_common import init_db, env_lat_lon, parse_date_arg
 
 

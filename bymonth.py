@@ -50,6 +50,8 @@ import zlib
 from collections import defaultdict
 from datetime import datetime, time, timezone, timedelta, date
 
+from station_ids import AMBIENT_ID
+
 try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover

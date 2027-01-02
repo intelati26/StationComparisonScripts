@@ -433,8 +433,8 @@ def draw_extremes_header_fig(fig, top_edge, rows, row_height_frac):
                  fontweight="bold", color=color or "black")
 
 
-def print_daily_extremes(series, label_prefix="", unit="F"):
-    """Console-only per-day max/min diagnostic (local calendar days).
+def print_daily_extremes(series, tz, label_prefix="", unit="F"):
+    """Console-only per-day max/min diagnostic (calendar days and times of `tz`).
     Used to plot these directly on the graph via annotate_daily_extremes,
     which collided with 6h block badges and other in-graph elements at
     wider date ranges -- the visual representation moved to
@@ -444,12 +444,13 @@ def print_daily_extremes(series, label_prefix="", unit="F"):
     s = series.dropna()
     if s.empty:
         return
+    s = s.tz_convert(tz)
     for day, group in s.groupby(s.index.date):
         if len(group) < 2:
             continue
         print(f"  {day} {label_prefix or 'series'}"
-             f" Max {group.max():.1f}{unit} @ {group.idxmax().strftime('%H:%M')}"
-             f" | Min {group.min():.1f}{unit} @ {group.idxmin().strftime('%H:%M')}")
+             f" Max {group.max():.1f}{unit} @ {group.idxmax().strftime('%H:%M %Z')}"
+             f" | Min {group.min():.1f}{unit} @ {group.idxmin().strftime('%H:%M %Z')}")
 
 
 def render_windrose(df, cutoff, end_time, out_path=None, ax=None, show_calm=False):
@@ -1517,7 +1518,7 @@ def main():
             # collided with 6h block badges and other elements at wider
             # date ranges with no clean fix within the plot area itself.
             station_series_for_summary[col] = (sub[col], color or "gray")
-            print_daily_extremes(sub[col], label_prefix=f"{col}: ")
+            print_daily_extremes(sub[col], tz, label_prefix=f"{col}: ")
 
     # --- TOP PANEL: MODEL LINE(S) ---
     # URMA/RTMA are observation-quality analysis, not a forecast -- they
@@ -1740,6 +1741,9 @@ def main():
             if len(daily_groups) > MAX_SUMMARY_DAYS:
                 truncated_days = len(daily_groups) - MAX_SUMMARY_DAYS
                 daily_groups = daily_groups[-MAX_SUMMARY_DAYS:]
+            def nothing(end):
+                """More can only come for a stretch that the analysis has not passed yet."""
+                return "no data yet" if pd.Timestamp(end) > regime_split else "no data"
             for day_date, day_errors in daily_groups:
                 # local midnight to local midnight: 23 or 25 hours when the clocks change
                 day_start = pd.Timestamp(day_date).tz_localize(tz)
@@ -1787,7 +1791,7 @@ def main():
                         elif dt_n > 0:
                             daily_lines.append(f"           Daytime      Bias —  SD —  n={dt_n}")
                         else:
-                            daily_lines.append(f"           Daytime      no data yet")
+                            daily_lines.append(f"           Daytime      {nothing(evening_sunset)}")
                     else:
                         daily_lines.append(f"           Daytime      not yet started")
                 else:
@@ -1807,7 +1811,7 @@ def main():
                         elif nt_n > 0:
                             daily_lines.append(f"           {night_label}{tag}  Bias —  SD —  n={nt_n}")
                         else:
-                            daily_lines.append(f"           {night_label}{tag}  no data yet")
+                            daily_lines.append(f"           {night_label}{tag}  {nothing(next_sunrise)}")
                     else:
                         daily_lines.append(f"           {night_label}  not yet started")
                 elif evening_sunset is None:
@@ -1842,7 +1846,7 @@ def main():
                          label="Bias against HRRR (in no average)")
             # Daily max/min moved to a summary row above the plot (see
             # add_extremes_header) -- same reasoning as ax1 above.
-            print_daily_extremes(error_series, label_prefix="Bias ")
+            print_daily_extremes(error_series, tz, label_prefix="Bias ")
 
             ax2.plot(timestamps, rolling_bias.reindex(timestamps), linestyle="-", linewidth=2.0, color="darkred",
                      zorder=3, label="3-Hr Rolling Average Bias")
